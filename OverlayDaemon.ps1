@@ -87,8 +87,8 @@ public static class NativeOverlay {
         }, IntPtr.Zero);
         return found;
     }
-    // Deliver the configured prompt to the visible Harness composer with ordinary user input.
-    // Nothing is read from the chat and no text is logged by the overlay.
+    // Legacy v0.1.1 helper kept for source compatibility. The v0.1.2 Next button
+    // is local-only and never calls this method or activates a chat window.
     public static bool SendToHarnessChat(string text) {
         if (String.IsNullOrWhiteSpace(text)) return false;
         IntPtr target = FindHarnessWindow();
@@ -472,23 +472,29 @@ function Invoke-OverlayAction {
     $state = $script:ActionState
     if ($null -eq $state -or -not $state.Active -or $state.Busy) { return }
     $state.Busy = $true
-    $sent = $false
     try {
         $state.Button.IsEnabled = $false
-        $state.Button.Content = 'Отправляю…'
-        $sent = [NativeOverlay]::SendToHarnessChat([string]$state.Text)
-    } catch { $sent = $false }
-    if ($sent) {
-        $state.Active = $false
+        $pages = @($state.Pages)
+        if ($state.PageIndex -ge $pages.Count) { throw 'No local pages remain.' }
+        $hint = $script:Hints[$state.Id]
+        if ($null -eq $hint -or $null -eq $hint.Label) { throw 'Hint is unavailable.' }
+        $hint.Label.Text = [string]$pages[$state.PageIndex]
+        $state.PageIndex++
         $state.Sent = $true
         $state.Busy = $false
-        try { $state.Window.Hide() } catch { }
-        Write-DaemonLog ("action sent id={0}" -f $state.Id)
-    } else {
+        if ($state.PageIndex -ge $pages.Count) {
+            $state.Active = $false
+            try { $state.Window.Hide() } catch { }
+        } else {
+            $state.Button.Content = $state.Label
+            $state.Button.IsEnabled = $true
+        }
+        Write-DaemonLog ("action page id={0} page={1} pages={2}" -f $state.Id, $state.PageIndex, $pages.Count)
+    } catch {
         $state.Busy = $false
-        $state.Button.Content = 'Не отправлено · повторить'
+        $state.Button.Content = 'Не применено · повторить'
         $state.Button.IsEnabled = $true
-        Write-DaemonLog ("action error id={0} code=E_SEND" -f $state.Id)
+        Write-DaemonLog ("action error id={0} code=E_ACTION" -f $state.Id)
     }
 }
 
@@ -559,7 +565,9 @@ function Show-ActionButton([string]$Id, [string]$Label, [string]$Prompt, [int]$C
     $window.Left = $x * $scale
     $window.Top = $y * $scale
     $window.Content = $button
-    $state = @{ Id = $Id; Text = $Prompt; Label = $Label; Window = $window; Button = $button; X = [int]$x; Y = [int]$y; Width = $aw; Height = $ah; Side = $side; Active = $true; Busy = $false; Sent = $false }
+    $pages = @([regex]::Split($Prompt, ' \|\|\| ') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($pages.Count -lt 1) { throw 'action_text must contain a non-empty local caption.' }
+    $state = @{ Id = $Id; Label = $Label; Pages = $pages; PageIndex = 0; Window = $window; Button = $button; X = [int]$x; Y = [int]$y; Width = $aw; Height = $ah; Side = $side; Active = $true; Busy = $false; Sent = $false }
     $script:ActionWindow = $window
     $script:ActionState = $state
     $button.Add_Click({ try { Invoke-OverlayAction } catch { Write-DaemonLog 'action error code=E_HANDLER' } })
@@ -812,7 +820,7 @@ function Show-Hint($Cmd) {
     [System.Windows.Controls.Canvas]::SetTop($card, (Convert-Y $y))
     [void]$layer.Children.Add($card)
     [void]$script:Canvas.Children.Add($layer)
-    $script:Hints[$id] = @{ Layer = $layer; X = [int][math]::Round($x); Y = [int][math]::Round($y); Width = $width; Height = $height; HasArrow = $hasToX }
+    $script:Hints[$id] = @{ Layer = $layer; Label = $label; X = [int][math]::Round($x); Y = [int][math]::Round($y); Width = $width; Height = $height; HasArrow = $hasToX }
 
     if (-not $script:Window.IsVisible) { $script:Window.Show() }
     $script:Window.Topmost = $true
