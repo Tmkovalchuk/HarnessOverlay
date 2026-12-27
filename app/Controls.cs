@@ -388,11 +388,17 @@ namespace HarnessOverlayApp
 
             if (ArrowEnabled && Target.HasValue)
             {
+                int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN); int vy = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
                 int sw = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN); int sh = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
                 if (sw > 0 && sh > 0)
                 {
-                    float tx = cardX + (float)(Target.Value.X / (double)sw) * W;
-                    float ty = cardY + (float)Target.Value.Y / sh * H;
+                    // Map the real desktop point onto the miniature desktop, independent of the card position.
+                    // Keep the marker inside the rounded frame even for extreme or virtual-screen coordinates.
+                    float pad = 8f;
+                    double nx = Math.Max(0.0, Math.Min(1.0, (Target.Value.X - vx) / (double)sw));
+                    double ny = Math.Max(0.0, Math.Min(1.0, (Target.Value.Y - vy) / (double)sh));
+                    float tx = pad + (float)nx * (W - 2f * pad);
+                    float ty = pad + (float)ny * (H - 2f * pad);
                     float cx = card.X + card.Width / 2f, cy = card.Y + card.Height / 2f;
                     float dx = tx - cx, dy = ty - cy;
                     float startX = cx, startY = cy;

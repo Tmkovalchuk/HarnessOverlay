@@ -71,12 +71,7 @@ namespace HarnessOverlayApp
     internal static class NativeMethods
     {
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
-        [StructLayout(LayoutKind.Sequential)] public struct MSLLHOOKSTRUCT { public POINT pt; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
-        public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
-        public const int WH_MOUSE_LL = 14;
-        public const int WM_LBUTTONDOWN = 0x0201;
         public const int VK_ESCAPE = 0x1B;
-        public const int VK_LBUTTON = 0x01;
         public const int SM_XVIRTUALSCREEN = 76;
         public const int SM_YVIRTUALSCREEN = 77;
         public const int SM_CXVIRTUALSCREEN = 78;
@@ -87,12 +82,7 @@ namespace HarnessOverlayApp
 
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
         [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
-        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc callback, IntPtr hMod, uint threadId);
-        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hook);
-        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int nCode, IntPtr wParam, IntPtr lParam);
-        [DllImport("kernel32.dll")] public static extern IntPtr GetModuleHandle(string name);
         [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int key);
-        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
         [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
         [DllImport("user32.dll")] public static extern bool UnregisterHotKey(IntPtr hwnd, int id);
         [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);

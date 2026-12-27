@@ -19,6 +19,7 @@ namespace HarnessOverlayApp
     {
         private readonly string bridgePath;
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
+        private readonly object callGate = new object();
         public OverlayBridge(string appDirectory)
         {
             bridgePath = Path.Combine(appDirectory, "bridge.mjs");
@@ -27,6 +28,13 @@ namespace HarnessOverlayApp
         private static string Quote(string value) { return "\"" + value.Replace("\"", "\\\"") + "\""; }
 
         public BridgeResponse Call(string command, Dictionary<string, object> input)
+        {
+            // One helper conversation at a time. In particular, exit must not overtake
+            // an in-flight show/clear and leave a freshly started helper behind.
+            lock (callGate) { return CallCore(command, input); }
+        }
+
+        private BridgeResponse CallCore(string command, Dictionary<string, object> input)
         {
             Process process = null;
             try

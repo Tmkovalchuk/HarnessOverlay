@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -39,13 +38,10 @@ namespace HarnessOverlayApp
         private NotifyIcon tray;
         private ContextMenuStrip trayMenu;
         private Icon ownedIcon;
-        private IntPtr mouseHook = IntPtr.Zero;
-        private NativeMethods.LowLevelMouseProc hookProc;
         private Timer pickTimer;
         private Timer statusTimer;
+        private PickSurface pickSurface;
         private bool picking;
-        private bool pickHandled;
-        private bool pickLeftWasDown;
         private bool suppressArrowPrompt;
         private bool mutating;
         private bool closing;
@@ -414,27 +410,16 @@ namespace HarnessOverlayApp
             tray = new NotifyIcon();
             tray.Icon = Icon ?? SystemIcons.Application; tray.Text = "Harness Overlay"; tray.ContextMenuStrip = trayMenu;
             tray.MouseDoubleClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowPanel(); };
-            tray.Visible = true;
+            // Register with the notification area once the message loop is running (OnShown).
             statusTimer = new Timer(); statusTimer.Interval = 3000;
             statusTimer.Tick += async delegate { await RefreshStatus(true); };
             pickTimer = new Timer(); pickTimer.Interval = 40;
             pickTimer.Tick += delegate
             {
-                if (!picking || pickHandled) return;
-                if ((NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0) { pickHandled = true; FinishPick(null, true); return; }
-                // Belt-and-braces: also watch the physical left button in case a low-level hook is removed
-                // by Windows (for example after a desktop switch or an input timeout).
-                bool down = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
-                if (down && !pickLeftWasDown)
-                {
-                    NativeMethods.POINT cursor;
-                    if (NativeMethods.GetCursorPos(out cursor))
-                    {
-                        pickHandled = true;
-                        FinishPick(new Point(cursor.X, cursor.Y), false);
-                    }
-                }
-                pickLeftWasDown = down;
+                // Esc works through normal keyboard focus on PickSurface; this polling
+                // fallback also lets the user cancel if focus is taken by another window.
+                if (picking && !closing && (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0)
+                    FinishPick(null, true);
             };
         }
 
@@ -664,21 +649,24 @@ namespace HarnessOverlayApp
                 if (!r.Ok) { SetFeedback(FriendlyError(r.Error), Palette.Red); return; }
                 instructionShown = true;
                 picking = true;
-                pickHandled = false; pickLeftWasDown = false;
                 Hide();
-                hookProc = new NativeMethods.LowLevelMouseProc(MouseHookProc);
-                mouseHook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, hookProc, NativeMethods.GetModuleHandle(null), 0);
-                if (mouseHook == IntPtr.Zero)
-                {
-                    picking = false;
-                    try { var ign = await Task.Run(() => bridge.Call("clear", null)); } catch { }
-                    ShowPanel();
-                    SetFeedback("Не удалось начать выбор цели. Попробуйте ещё раз.", Palette.Red);
-                    return;
-                }
+                pickSurface = new PickSurface(SystemInformation.VirtualScreen, OnPickSurfaceCompleted);
+                pickSurface.Show();
+                pickSurface.Activate();
+                pickSurface.Focus();
                 pickTimer.Start();
             }
-            catch (Exception ex) { if (!closing) SetFeedback(FriendlyError(ex.Message), Palette.Red); }
+            catch
+            {
+                picking = false;
+                ClosePickSurface();
+                if (!closing)
+                {
+                    try { bridge.Call("clear", null); } catch { }
+                    ShowPanel();
+                    SetFeedback("Не удалось начать выбор цели. Попробуйте ещё раз.", Palette.Red);
+                }
+            }
             finally
             {
                 if (!picking)
@@ -694,33 +682,25 @@ namespace HarnessOverlayApp
             }
         }
 
-        private IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        private void OnPickSurfaceCompleted(Point? point, bool cancelled)
         {
-            if (nCode >= 0 && wParam == (IntPtr)NativeMethods.WM_LBUTTONDOWN && picking && !pickHandled)
-            {
-                var info = (NativeMethods.MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(NativeMethods.MSLLHOOKSTRUCT));
-                Point pt = new Point(info.pt.X, info.pt.Y);
-                pickHandled = true;
-                if (!IsDisposed) BeginInvoke((Action)delegate { FinishPick(pt, false); });
-                return (IntPtr)1;
-            }
-            return NativeMethods.CallNextHookEx(mouseHook, nCode, wParam, lParam);
+            if (picking && !closing) FinishPick(point, cancelled);
         }
 
-        private void UnhookMouse()
+        private void ClosePickSurface()
         {
-            if (mouseHook != IntPtr.Zero)
-            {
-                NativeMethods.UnhookWindowsHookEx(mouseHook);
-                mouseHook = IntPtr.Zero;
-            }
+            var surface = pickSurface;
+            pickSurface = null;
+            if (surface == null) return;
+            try { if (!surface.IsDisposed) { surface.Hide(); surface.Dispose(); } } catch { }
         }
 
         private async void FinishPick(Point? chosen, bool cancelled)
         {
             if (!picking) return;
             picking = false;
-            pickTimer.Stop(); UnhookMouse();
+            pickTimer.Stop();
+            if (pickSurface != null) pickSurface.Hide();
             if (!cancelled && chosen.HasValue)
             {
                 targetPoint = chosen;
@@ -733,6 +713,7 @@ namespace HarnessOverlayApp
             UpdateTargetUi();
             try { await Task.Run(() => bridge.Call("clear", null)); } catch { }
             if (closing || IsDisposed) return;
+            ClosePickSurface();
             arrowToggle.Enabled = true; pickButton.Enabled = true; showButton.Enabled = true; clearButton.Enabled = true;
             mutating = false;
             activeId = null; showButton.Text = "Показать подсказку";
@@ -842,6 +823,8 @@ namespace HarnessOverlayApp
         protected override async void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            // Register with the notification area once the window and message loop are live.
+            if (tray != null) tray.Visible = true;
             statusTimer.Start();
             await RefreshStatus(true);
             textBox.Focus();
@@ -852,7 +835,7 @@ namespace HarnessOverlayApp
         {
             closing = true;
             statusTimer.Stop(); pickTimer.Stop();
-            picking = false; UnhookMouse();
+            picking = false; ClosePickSurface();
             if (tray != null) tray.Visible = false;
             try { bridge.Call("close", null); } catch { }
             base.OnFormClosing(e);
@@ -862,6 +845,7 @@ namespace HarnessOverlayApp
         {
             if (statusTimer != null) statusTimer.Dispose();
             if (pickTimer != null) pickTimer.Dispose();
+            ClosePickSurface();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
             if (trayMenu != null) trayMenu.Dispose();
             if (ownedIcon != null) ownedIcon.Dispose();
