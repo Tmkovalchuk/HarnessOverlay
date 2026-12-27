@@ -1,4 +1,4 @@
-// Executed: node --test tests\validation.test.mjs (5/5 passed before the MCP contract test was added).
+// Executed: node --test tests\validation.test.mjs (pure, no helper process or IPC files).
 // Pure validation checks: this file does not start the overlay helper or write IPC files.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -59,4 +59,41 @@ test('runtime directory is local temp, not the synced project', () => {
   assert.equal(p.runtimeDir.startsWith(path.resolve(os.tmpdir())), true);
   assert.equal(p.runtimeDir.toLowerCase().startsWith(projectRoot.toLowerCase()), false);
   assert.equal(p.daemonScript, path.join(projectRoot, 'OverlayDaemon.ps1'));
+});
+
+test('target rectangle implies a real element and automatic placement', () => {
+  const parsed = validateShow({ text: 'Click Next', target_rect: { x: 100.4, y: 200.6, width: 179.6, height: 59.2 } });
+  assert.deepEqual(parsed.target_rect, { x: 100, y: 201, width: 180, height: 59 });
+  assert.equal(parsed.placement, 'auto');
+  assert.equal('anchor' in parsed, false);
+  assert.equal('x' in parsed, false);
+  assert.equal('arrow_to_x' in parsed, false);
+});
+
+test('target rectangle also allows explicit layout and explicit arrow controls', () => {
+  const manual = validateShow({ text: 'Click Next', target_rect: { x: 10, y: 20, width: 30, height: 40 }, x: 300, y: 90 });
+  assert.equal('placement' in manual, false);
+  assert.equal(manual.x, 300);
+  const anchored = validateShow({ text: 'Click Next', target_rect: { x: 10, y: 20, width: 30, height: 40 }, anchor: 'top-left' });
+  assert.equal('placement' in anchored, false);
+  const explicit = validateShow({ text: 'Click here', target_rect: { x: 10, y: 20, width: 30, height: 40 }, arrow_to_x: 25, arrow_to_y: 30, arrow_from_x: 100, arrow_from_y: 40 });
+  assert.equal(explicit.placement, 'auto');
+  assert.equal(explicit.arrow_to_x, 25);
+  assert.equal(explicit.arrow_from_x, 100);
+});
+
+test('invalid target rectangles and placement combinations are rejected', () => {
+  const rect = { x: 10, y: 20, width: 30, height: 40 };
+  const bad = [
+    { text: 'ok', target_rect: null, placement: 'auto' }, { text: 'ok', target_rect: [] },
+    { text: 'ok', target_rect: {} }, { text: 'ok', target_rect: { x: 1, y: 2, width: 3 } },
+    { text: 'ok', target_rect: { ...rect, radius: 4 } }, { text: 'ok', target_rect: { ...rect, width: 0 } },
+    { text: 'ok', target_rect: { ...rect, height: -1 } }, { text: 'ok', target_rect: { ...rect, width: 100001 } },
+    { text: 'ok', target_rect: { ...rect, x: '10' } }, { text: 'ok', target_rect: { ...rect, y: NaN } },
+    { text: 'ok', target_rect: { ...rect, width: Infinity } }, { text: 'ok', placement: 'auto' },
+    { text: 'ok', target_rect: rect, placement: 'left' }, { text: 'ok', target_rect: rect, placement: 'auto', anchor: 'center' },
+    { text: 'ok', target_rect: rect, placement: 'auto', x: 1, y: 2 },
+    { text: 'ok', target_rect: rect, arrow_from_x: 1 }, { text: 'ok', target_rect: rect, arrow_from_y: 1 }
+  ];
+  for (const input of bad) assert.throws(() => validateShow(input), Error, JSON.stringify(input));
 });

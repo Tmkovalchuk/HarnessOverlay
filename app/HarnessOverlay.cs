@@ -55,6 +55,7 @@ namespace HarnessOverlayApp
         private bool hotkeysRegistered;
         private bool layoutScaled;
         private Point? targetPoint;
+        private Rectangle? targetRegion;
         private string activeId;
         private const int HotkeyToggle = 0x484F;
         private const int HotkeyClear = 0x484C;
@@ -308,7 +309,7 @@ namespace HarnessOverlayApp
             arrowToggle.AccessibleName = "Стрелка к элементу";
             arrowPanel.Controls.Add(arrowToggle);
             var title = new Label();
-            title.Text = "Стрелка к элементу"; title.AutoSize = true; title.Location = new Point(82, 15);
+            title.Text = "Стрелка и рамка"; title.AutoSize = true; title.Location = new Point(82, 15);
             title.Font = new Font("Segoe UI Semibold", 10.25F, FontStyle.Regular, GraphicsUnit.Point);
             title.ForeColor = Palette.Text; title.BackColor = Color.Transparent;
             arrowPanel.Controls.Add(title);
@@ -328,8 +329,8 @@ namespace HarnessOverlayApp
             pickButton.TextColor = Palette.TextSoft; pickButton.Cursor = Cursors.Hand;
             pickButton.Activated += delegate { EnableArrowAndPick(); };
             arrowPanel.Controls.Add(pickButton);
-            tips.SetToolTip(pickButton, "Скрыть панель и указать элемент на экране. Клик по цели не нажмёт её.");
-            tips.SetToolTip(arrowToggle, "Добавить жёлтую стрелку к выбранному элементу.");
+            tips.SetToolTip(pickButton, "Скрыть панель и выбрать элемент: обведите его мышью для золотой рамки или кликните для стрелки к точке. Цель не получит лишний клик.");
+            tips.SetToolTip(arrowToggle, "Показать золотую рамку вокруг выбранной области и стрелку к ней.");
             arrowToggle.CheckedChanged += delegate
             {
                 if (suppressArrowPrompt) { UpdateTargetUi(); return; }
@@ -629,7 +630,7 @@ namespace HarnessOverlayApp
                 // Esc works through normal keyboard focus on PickSurface; this polling
                 // fallback also lets the user cancel if focus is taken by another window.
                 if (picking && !closing && (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0)
-                    FinishPick(null, true);
+                    FinishPick(null, Point.Empty, true);
             };
         }
 
@@ -722,10 +723,16 @@ namespace HarnessOverlayApp
             var input = new Dictionary<string, object>();
             input["id"] = activeId ?? ("panel-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             input["text"] = textBox.Text.Trim();
-            input["anchor"] = selectedAnchor;
             input["width"] = widthSlider.Value;
             input["font_size"] = fontSlider.Value;
-            if (arrowToggle.Checked && targetPoint.HasValue)
+            if (arrowToggle.Checked && targetRegion.HasValue && targetRegion.Value.Width > 0 && targetRegion.Value.Height > 0)
+            {
+                // The engine positions a framed target automatically, beside the element.
+                var rr = targetRegion.Value;
+                input["target_rect"] = new Dictionary<string, object> { { "x", rr.X }, { "y", rr.Y }, { "width", rr.Width }, { "height", rr.Height } };
+            }
+            else input["anchor"] = selectedAnchor;
+            if (arrowToggle.Checked && !targetRegion.HasValue && targetPoint.HasValue)
             {
                 input["arrow_to_x"] = targetPoint.Value.X;
                 input["arrow_to_y"] = targetPoint.Value.Y;
@@ -764,6 +771,8 @@ namespace HarnessOverlayApp
                     activeId = newId;
                     int h = 108; if (r.Data.ContainsKey("height")) { try { h = Convert.ToInt32(r.Data["height"]); } catch { } }
                     preview.LastCardHeight = h; preview.RefreshPreview();
+                    preview.PlacementSide = (r.Data.ContainsKey("auto_side") && r.Data["auto_side"] != null) ? Convert.ToString(r.Data["auto_side"]) : null;
+                    preview.RefreshPreview();
                     showButton.Text = "Обновить подсказку";
                     SetFeedback("Подсказка на экране", Palette.Green);
                     ApplyStatus(r.Data);
@@ -817,9 +826,15 @@ namespace HarnessOverlayApp
         private void UpdateTargetUi()
         {
             bool has = targetPoint.HasValue;
-            if (has)
+            if (has && targetRegion.HasValue)
             {
-                targetStatus.Text = String.Format("Цель: X {0}, Y {1} · выбрана на экране", targetPoint.Value.X, targetPoint.Value.Y);
+                targetStatus.Text = String.Format("Область {0} × {1} px · рамка и умное размещение", targetRegion.Value.Width, targetRegion.Value.Height);
+                targetStatus.ForeColor = arrowToggle.Checked ? Palette.Gold : Palette.Muted;
+                pickButton.Text = "Изменить область";
+            }
+            else if (has)
+            {
+                targetStatus.Text = String.Format("Точка X {0}, Y {1} · стрелка к курсору", targetPoint.Value.X, targetPoint.Value.Y);
                 targetStatus.ForeColor = arrowToggle.Checked ? Palette.CyanSoft : Palette.Muted;
                 pickButton.Text = "Изменить цель";
             }
@@ -831,6 +846,8 @@ namespace HarnessOverlayApp
             }
             preview.ArrowEnabled = arrowToggle.Checked && has;
             preview.Target = targetPoint;
+            preview.TargetRect = targetRegion;
+            preview.AutoPlacement = arrowToggle.Checked && targetRegion.HasValue;
             preview.RefreshPreview();
         }
 
@@ -859,7 +876,7 @@ namespace HarnessOverlayApp
                 if (closing || IsDisposed) return;
                 var input = new Dictionary<string, object>();
                 input["id"] = "panel-picker";
-                input["text"] = "Кликните по элементу, который нужно объяснить.\nEsc — отменить выбор.";
+                input["text"] = "Обведите элемент мышью — появится золотая рамка.\nКороткий клик — только стрелка к точке.\nEsc — отменить выбор.";
                 input["anchor"] = "top-center"; input["width"] = 500; input["font_size"] = 19;
                 var r = await Task.Run(() => bridge.Call("show", input));
                 if (closing || IsDisposed) return;
@@ -899,9 +916,9 @@ namespace HarnessOverlayApp
             }
         }
 
-        private void OnPickSurfaceCompleted(Point? point, bool cancelled)
+        private void OnPickSurfaceCompleted(Rectangle? area, Point point, bool cancelled)
         {
-            if (picking && !closing) FinishPick(point, cancelled);
+            if (picking && !closing) FinishPick(area, point, cancelled);
         }
 
         private void ClosePickSurface()
@@ -912,15 +929,24 @@ namespace HarnessOverlayApp
             try { if (!surface.IsDisposed) { surface.Hide(); surface.Dispose(); } } catch { }
         }
 
-        private async void FinishPick(Point? chosen, bool cancelled)
+        private async void FinishPick(Rectangle? chosenArea, Point chosen, bool cancelled)
         {
             if (!picking) return;
             picking = false;
             pickTimer.Stop();
             if (pickSurface != null) pickSurface.Hide();
-            if (!cancelled && chosen.HasValue)
+            if (!cancelled && chosenArea.HasValue)
             {
+                targetRegion = chosenArea;
+                targetPoint = new Point(chosenArea.Value.X + chosenArea.Value.Width / 2, chosenArea.Value.Y + chosenArea.Value.Height / 2);
+                preview.PlacementSide = null;
+                suppressArrowPrompt = true; arrowToggle.Checked = true; suppressArrowPrompt = false;
+            }
+            else if (!cancelled)
+            {
+                targetRegion = null;
                 targetPoint = chosen;
+                preview.PlacementSide = null;
                 suppressArrowPrompt = true; arrowToggle.Checked = true; suppressArrowPrompt = false;
             }
             else if (targetPoint == null)
@@ -935,7 +961,8 @@ namespace HarnessOverlayApp
             mutating = false;
             activeId = null; showButton.Text = "Показать подсказку";
             ShowPanel();
-            if (!cancelled && chosen.HasValue) SetFeedback("Цель выбрана. Нажмите «Показать подсказку».", Palette.Gold);
+            if (!cancelled && chosenArea.HasValue) SetFeedback("Область выделена. Нажмите «Показать подсказку».", Palette.Gold);
+            else if (!cancelled) SetFeedback("Точка выбрана. Нажмите «Показать подсказку».", Palette.Gold);
             else if (cancelled && targetPoint.HasValue) SetFeedback("Выбор отменён. Прежняя цель сохранена.", Palette.TextSoft);
             else SetFeedback("Выбор цели отменён.", Palette.TextSoft);
             await RefreshStatus(true);

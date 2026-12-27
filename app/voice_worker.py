@@ -202,7 +202,7 @@ class VoiceEngine:
                 shown = self._show(intent["caption"], target=target)
                 if not shown: return
                 if target is not None:
-                    message = "Стрелка указывает на «" + target["name"].strip() + "»."
+                    message = "Рамка и стрелка указывают на «" + target["name"].strip() + "»."
                 elif intent["target"]:
                     message = "Подсказка показана. Цель «" + intent["target"] + "» не найдена среди видимых кнопок."
                 else:
@@ -244,8 +244,12 @@ class VoiceEngine:
     def _show(self, text, target=None):
         try:
             args = ["show", "--id", "voice-answer", "--text", text[:1480], "--anchor", "bottom-right", "--width", "540", "--font-size", "21"]
-            if target is not None:
-                # Keep the card off the target so the arrow has a clear line of sight.
+            if target is not None and target.get("width", 0) > 0 and target.get("height", 0) > 0:
+                # UIA gave us the real control bounds (centre + size). Outline that
+                # region and let the engine choose a clear caption spot beside it.
+                left = int(round(target["x"] - target["width"] / 2.0)); top = int(round(target["y"] - target["height"] / 2.0))
+                args[5:7] = ["--target-rect", "%d,%d,%d,%d" % (left, top, int(round(target["width"])), int(round(target["height"])))]
+            elif target is not None:
                 if target["x"] >= 1780 and target["y"] >= 1320: args[6] = "top-left"
                 args += ["--arrow-to-x", str(int(target["x"])), "--arrow-to-y", str(int(target["y"]))]
             with self.overlay_lock:

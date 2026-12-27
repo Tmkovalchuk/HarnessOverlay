@@ -14,7 +14,7 @@ const TOOLS = [
   {
     name: 'show',
     title: 'Show teaching overlay',
-    description: 'Show or update a non-interactive, always-on-top teaching caption with a dark backing card and an optional arrow over Windows applications. It never takes focus or blocks clicks. Coordinates are physical desktop pixels (the same global bounds reported by window tools); x,y is the card top-left. Omit x,y to place by anchor. The tool returns the actual clamped card bounds, so read them if position matters. Multiple hints can coexist; use clear or close when finished.',
+    description: 'Show or update a non-interactive, always-on-top teaching caption with a dark backing card, optional arrow and optional glowing region outline over Windows applications. It never takes focus or blocks clicks. Coordinates are physical desktop pixels (the same global bounds reported by window tools); x,y is the card top-left. For a button, field or any referenced UI region, pass target_rect: the daemon outlines that region in gold and draws an arrow at its frame. With target_rect and no x,y/anchor, the caption automatically sits beside the target on the first side with enough room instead of covering it. Omit target_rect and use arrow_to for a plain point arrow. The tool returns actual card bounds, the target rectangle, placement and the arrow tip, so read them if position matters. Multiple hints can coexist; use clear or close when finished.',
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['text'],
       properties: {
@@ -30,7 +30,13 @@ const TOOLS = [
         arrow_to_x: point('arrow_to_x', 'Arrow tip X coordinate (the UI control to point at). Pair with arrow_to_y. Omit for no arrow.'),
         arrow_to_y: point('arrow_to_y', 'Arrow tip Y coordinate. Pair with arrow_to_x.'),
         arrow_from_x: point('arrow_from_x', 'Optional explicit arrow tail X. By default the arrow starts on the card edge nearest the target.'),
-        arrow_from_y: point('arrow_from_y', 'Optional explicit arrow tail Y; pair with arrow_from_x.')
+        arrow_from_y: point('arrow_from_y', 'Optional explicit arrow tail Y; pair with arrow_from_x.'),
+        target_rect: {
+          type: 'object', additionalProperties: false, required: ['x','y','width','height'],
+          description: 'Visible UI element bounds in physical desktop pixels, e.g. the control bounds reported by a window tool. Draws a gold glowing outline around it and, unless arrow_to_x/y is supplied, an arrow ending at its frame. When x,y/anchor are omitted the caption is automatically placed beside this region.',
+          properties: { x: point('x', 'Region left edge.'), y: point('y', 'Region top edge.'), width: { type: 'number', minimum: 1, maximum: 100000, description: 'Region width in pixels.' }, height: { type: 'number', minimum: 1, maximum: 100000, description: 'Region height in pixels.' } }
+        },
+        placement: { type: 'string', enum: ['auto'], description: 'Optional explicit automatic placement beside target_rect. It is already the default for target_rect without anchor/x,y; omit to use automatic placement. Supply anchor or x,y instead for a manual caption position.' }
       }
     }
   },
@@ -54,7 +60,8 @@ async function callTool(name, args) {
 function summarize(name, result) {
   if (name === 'show') {
     const arrow = result.arrow ? '; arrow ' + result.arrow.from_x + ',' + result.arrow.from_y + ' -> ' + result.arrow.to_x + ',' + result.arrow.to_y : '';
-    return 'Shown hint ' + result.id + ' at x=' + result.x + ', y=' + result.y + ', size=' + result.width + 'x' + result.height + arrow + '; active hints: ' + result.count + '. Positioning: ' + (result.positioning || 'absolute') + '.';
+    const region = result.target_rect ? '; outlined region ' + result.target_rect.x + ',' + result.target_rect.y + ' ' + result.target_rect.width + 'x' + result.target_rect.height : '';
+    return 'Shown hint ' + result.id + ' at x=' + result.x + ', y=' + result.y + ', size=' + result.width + 'x' + result.height + region + arrow + '; active hints: ' + result.count + '. Positioning: ' + (result.positioning || 'absolute') + '.';
   }
   if (name === 'clear') return result.running ? 'Cleared ' + result.count + ' overlay hint(s); overlay helper is ready.' : 'No overlays to clear; overlay helper is not running.';
   if (name === 'close') return result.running ? 'Overlay helper is still stopping.' : (result.stopped ? 'Overlays cleared and overlay helper stopped.' : 'Overlay helper is not running.');

@@ -325,6 +325,9 @@ namespace HarnessOverlayApp
         public int CardWidth = 440;
         public bool ArrowEnabled = false;
         public Point? Target = null;
+        public Rectangle? TargetRect = null;
+        public bool AutoPlacement = false;
+        public string PlacementSide = null;
         public int LastCardHeight = 108;
         private static readonly Color CardFill = Color.FromArgb(26, 36, 51);
 
@@ -373,6 +376,35 @@ namespace HarnessOverlayApp
             using (var bar = new SolidBrush(Color.FromArgb(50, 8, 18, 31))) g.FillRectangle(bar, 0, H - 11, W, 11);
             for (int i = 0; i < 4; i++) using (var icon = new SolidBrush(Color.FromArgb(62, 97, 132))) g.FillEllipse(icon, W / 2f - 25 + i * 14, H - 8, 4.5f, 4.5f);
 
+            bool hasMiniRegion = false;
+            float mx = 0f, my = 0f, mw = 0f, mh = 0f;
+            if (AutoPlacement && TargetRect.HasValue)
+            {
+                int vx = NativeMethods.GetSystemMetrics(NativeMethods.SM_XVIRTUALSCREEN); int vy = NativeMethods.GetSystemMetrics(NativeMethods.SM_YVIRTUALSCREEN);
+                int sw = NativeMethods.GetSystemMetrics(NativeMethods.SM_CXVIRTUALSCREEN); int sh = NativeMethods.GetSystemMetrics(NativeMethods.SM_CYVIRTUALSCREEN);
+                if (sw > 0 && sh > 0)
+                {
+                    float pad = 8f; float uw = W - 2f * pad, uh = H - 2f * pad;
+                    Rectangle rr = TargetRect.Value;
+                    double nx = Math.Max(0.0, Math.Min(1.0, (rr.X - vx) / (double)sw));
+                    double ny = Math.Max(0.0, Math.Min(1.0, (rr.Y - vy) / (double)sh));
+                    mx = pad + (float)nx * uw; my = pad + (float)ny * uh;
+                    mw = Math.Max(5f, Math.Min(uw, (float)(rr.Width / (double)sw) * uw));
+                    mh = Math.Max(4f, Math.Min(uh, (float)(rr.Height / (double)sh) * uh));
+                    if (mx + mw > W - pad) mx = W - pad - mw;
+                    if (my + mh > H - pad) my = H - pad - mh;
+                    hasMiniRegion = true;
+                }
+            }
+            // The real overlay breathes softly. The static schematic keeps the same gold contour.
+            if (hasMiniRegion)
+            {
+                using (var wash = new SolidBrush(Color.FromArgb(32, Palette.Gold)))
+                using (var area = Draw.Round(new RectangleF(mx, my, mw, mh), 4f)) g.FillPath(wash, area);
+                using (var line = new Pen(Palette.Gold, 1.8f))
+                using (var area = Draw.Round(new RectangleF(mx, my, mw, mh), 4f)) g.DrawPath(line, area);
+            }
+
             int dw = Math.Max(88, (int)Math.Round(CardWidth * 0.215f));
             int dh = 46;
             int margin = 13; int bottomGap = 21;
@@ -385,6 +417,33 @@ namespace HarnessOverlayApp
             else if (Anchor == "center") cardY = (H - dh) / 2f;
             else cardY = margin;
             var card = new RectangleF(cardX, cardY, dw, dh);
+
+            if (AutoPlacement && hasMiniRegion)
+            {
+                string side = PlacementSide;
+                if (String.IsNullOrEmpty(side))
+                {
+                    // Optimistic preview until the engine reports the chosen side.
+                    if (my - 9f - dh >= 10f) side = "corner-top-right";
+                    else if (my > H * 0.45f) side = "above";
+                    else side = "below";
+                }
+                float gap = 9f;
+                switch (side)
+                {
+                    case "above": cardX = mx + mw / 2f - dw / 2f; cardY = my - gap - dh; break;
+                    case "below": cardX = mx + mw / 2f - dw / 2f; cardY = my + mh + gap; break;
+                    case "right": cardX = mx + mw + gap; cardY = my + mh / 2f - dh / 2f; break;
+                    case "left": cardX = mx - gap - dw; cardY = my + mh / 2f - dh / 2f; break;
+                    case "corner-top-left": cardX = 12f; cardY = 11f; break;
+                    case "corner-top-right": cardX = W - 12f - dw; cardY = 11f; break;
+                    case "corner-bottom-left": cardX = 12f; cardY = H - 11f - dh; break;
+                    default: cardX = W - 12f - dw; cardY = H - 11f - dh; break;
+                }
+                cardX = Math.Max(10f, Math.Min(W - 10f - dw, cardX));
+                cardY = Math.Max(10f, Math.Min(H - 10f - dh, cardY));
+                card = new RectangleF(cardX, cardY, dw, dh);
+            }
 
             if (ArrowEnabled && Target.HasValue)
             {
@@ -400,6 +459,15 @@ namespace HarnessOverlayApp
                     float tx = pad + (float)nx * (W - 2f * pad);
                     float ty = pad + (float)ny * (H - 2f * pad);
                     float cx = card.X + card.Width / 2f, cy = card.Y + card.Height / 2f;
+                    if (AutoPlacement && hasMiniRegion)
+                    {
+                        // Aim at the outline rim, just like the real engine aims at target_rect's frame.
+                        if (cx < mx || cx > mx + mw || cy < my || cy > my + mh)
+                        {
+                            tx = Math.Max(mx, Math.Min(mx + mw, cx));
+                            ty = Math.Max(my, Math.Min(my + mh, cy));
+                        }
+                    }
                     float dx = tx - cx, dy = ty - cy;
                     float startX = cx, startY = cy;
                     if (Math.Abs(dx) > 0.01f || Math.Abs(dy) > 0.01f)

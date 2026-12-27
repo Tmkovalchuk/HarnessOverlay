@@ -39,7 +39,7 @@ export function validateShow(input) {
   const text = input.text.trim();
   if (!text) throw new Error('text must not be empty');
   if (text.length > 1500) throw new Error('text must be at most 1500 characters');
-  const allowed = new Set(['text','id','x','y','anchor','dx','dy','width','font_size','arrow_to_x','arrow_to_y','arrow_from_x','arrow_from_y']);
+  const allowed = new Set(['text','id','x','y','anchor','dx','dy','width','font_size','arrow_to_x','arrow_to_y','arrow_from_x','arrow_from_y','target_rect','placement']);
   for (const key of Object.keys(input)) if (!allowed.has(key)) throw new Error('Unknown field: ' + key);
   const p = { text };
   if (input.id !== undefined) {
@@ -61,6 +61,29 @@ export function validateShow(input) {
   p.dy = Math.round(num(input.dy, 'dy', -100000, 100000, 0));
   p.width = Math.round(num(input.width, 'width', 260, 900, 440));
   p.font_size = num(input.font_size, 'font_size', 14, 40, 21);
+  // target_rect marks a real UI element, not a single point. Its rectangle is in physical desktop pixels.
+  // When no manual layout is supplied, the daemon places the caption beside it and points at its frame.
+  let hasRect = false;
+  if (input.target_rect !== undefined && input.target_rect !== null) {
+    const r = input.target_rect;
+    if (typeof r !== 'object' || Array.isArray(r)) throw new Error('target_rect must be an object with x, y, width and height');
+    const keys = Object.keys(r);
+    if (keys.length !== 4 || !['x','y','width','height'].every(k => keys.includes(k))) throw new Error('target_rect must contain exactly x, y, width and height');
+    const rx = Math.round(num(r.x, 'target_rect.x', -100000, 100000));
+    const ry = Math.round(num(r.y, 'target_rect.y', -100000, 100000));
+    const rw = Math.round(num(r.width, 'target_rect.width', 1, 100000));
+    const rh = Math.round(num(r.height, 'target_rect.height', 1, 100000));
+    p.target_rect = { x: rx, y: ry, width: rw, height: rh };
+    hasRect = true;
+  }
+  if (input.placement !== undefined) {
+    if (input.placement !== 'auto') throw new Error('placement must be auto (or omit it and provide explicit anchor/x,y for manual placement)');
+    if (!hasRect) throw new Error('placement: auto requires target_rect');
+    if (hasX || input.anchor !== undefined) throw new Error('placement: auto cannot be combined with anchor or x,y');
+    p.placement = 'auto';
+  } else if (hasRect && !hasX && input.anchor === undefined) {
+    p.placement = 'auto';
+  }
   const hasToX = input.arrow_to_x !== undefined && input.arrow_to_x !== null;
   const hasToY = input.arrow_to_y !== undefined && input.arrow_to_y !== null;
   if (hasToX !== hasToY) throw new Error('Provide arrow_to_x and arrow_to_y together');
@@ -74,8 +97,15 @@ export function validateShow(input) {
       p.arrow_from_x = num(input.arrow_from_x, 'arrow_from_x', -100000, 100000);
       p.arrow_from_y = num(input.arrow_from_y, 'arrow_from_y', -100000, 100000);
     }
-  } else if ((input.arrow_from_x !== undefined && input.arrow_from_x !== null) || (input.arrow_from_y !== undefined && input.arrow_from_y !== null)) {
-    throw new Error('arrow_from_x/arrow_from_y require arrow_to_x/arrow_to_y');
+  } else {
+    const hasFromX = input.arrow_from_x !== undefined && input.arrow_from_x !== null;
+    const hasFromY = input.arrow_from_y !== undefined && input.arrow_from_y !== null;
+    if (hasFromX !== hasFromY) throw new Error('Provide arrow_from_x and arrow_from_y together');
+    if (hasFromX && !hasRect) throw new Error('arrow_from_x/arrow_from_y require arrow_to_x/arrow_to_y or target_rect');
+    if (hasFromX) {
+      p.arrow_from_x = num(input.arrow_from_x, 'arrow_from_x', -100000, 100000);
+      p.arrow_from_y = num(input.arrow_from_y, 'arrow_from_y', -100000, 100000);
+    }
   }
   return p;
 }

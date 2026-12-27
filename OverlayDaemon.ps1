@@ -210,6 +210,177 @@ function New-ArrowGeometry([double]$X1, [double]$Y1, [double]$X2, [double]$Y2) {
     return @{ Halo = $halo; Shaft = $shaft; Outline = $outline; Head = $head }
 }
 
+function Get-TargetFrame([double]$RectX, [double]$RectY, [double]$RectW, [double]$RectH) {
+    # Keep the centreline inside the desktop even when an element touches or extends past an edge.
+    # Two physical pixels leave room for the rim stroke and its antialiasing on every side.
+    $inset = 2.0
+    $minLeft = [double]$script:VirtualLeft + $inset
+    $minTop = [double]$script:VirtualTop + $inset
+    $maxRight = [double]$script:VirtualLeft + [double]$script:VirtualWidth - $inset
+    $maxBottom = [double]$script:VirtualTop + [double]$script:VirtualHeight - $inset
+    $left = [math]::Max($minLeft, [math]::Min($RectX - 6.0, $maxRight))
+    $top = [math]::Max($minTop, [math]::Min($RectY - 6.0, $maxBottom))
+    $right = [math]::Max($left + 1.0, [math]::Min($RectX + $RectW + 6.0, $maxRight))
+    $bottom = [math]::Max($top + 1.0, [math]::Min($RectY + $RectH + 6.0, $maxBottom))
+    return @{ Left = $left; Top = $top; Right = $right; Bottom = $bottom }
+}
+
+function New-TargetHighlight([double]$RectX, [double]$RectY, [double]$RectW, [double]$RectH) {
+    # Shapes are layered like a lit interface token: a faint warm wash, a soft breathing
+    # aura, a dark contrast rim and a crisp golden outline. Strokes are centred on the frame.
+    # The arrow is added later by the caller, on top of the outline.
+    $visual = [System.Windows.Controls.Canvas]::new()
+    $visual.IsHitTestVisible = $false
+    $scale = $script:DpiScale
+    $frame = Get-TargetFrame $RectX $RectY $RectW $RectH
+    $frameW = $frame.Right - $frame.Left
+    $frameH = $frame.Bottom - $frame.Top
+    $radius = [math]::Min(12.0, [math]::Min($frameW, $frameH) * 0.34) * $scale
+    $left = Convert-X $frame.Left
+    $top = Convert-Y $frame.Top
+
+    $wash = [System.Windows.Shapes.Rectangle]::new()
+    $wash.Width = $frameW * $scale
+    $wash.Height = $frameH * $scale
+    $wash.RadiusX = $radius
+    $wash.RadiusY = $radius
+    $wash.Fill = Get-Brush '#14FFD166'
+    $wash.StrokeThickness = 0
+    $wash.IsHitTestVisible = $false
+    [System.Windows.Controls.Canvas]::SetLeft($wash, $left)
+    [System.Windows.Controls.Canvas]::SetTop($wash, $top)
+    [void]$visual.Children.Add($wash)
+
+    $aura = [System.Windows.Shapes.Rectangle]::new()
+    $aura.Width = $frameW * $scale
+    $aura.Height = $frameH * $scale
+    $aura.RadiusX = $radius
+    $aura.RadiusY = $radius
+    $aura.Fill = [System.Windows.Media.Brushes]::Transparent
+    $aura.Stroke = Get-Brush '#CCFFE38F'
+    $aura.StrokeThickness = 3.0 * $scale
+    $aura.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $aura.Opacity = 0.78
+    $aura.IsHitTestVisible = $false
+    $glow = [System.Windows.Media.Effects.DropShadowEffect]::new()
+    $glow.BlurRadius = 18 * $scale
+    $glow.ShadowDepth = 0
+    $glow.Direction = 0
+    $glow.Color = [System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFC857')
+    $glow.Opacity = 0.96
+    $glow.RenderingBias = [System.Windows.Media.Effects.RenderingBias]::Quality
+    $aura.Effect = $glow
+    [System.Windows.Controls.Canvas]::SetLeft($aura, $left)
+    [System.Windows.Controls.Canvas]::SetTop($aura, $top)
+    [void]$visual.Children.Add($aura)
+
+    $backing = [System.Windows.Shapes.Rectangle]::new()
+    $backing.Width = $frameW * $scale
+    $backing.Height = $frameH * $scale
+    $backing.RadiusX = $radius
+    $backing.RadiusY = $radius
+    $backing.Fill = [System.Windows.Media.Brushes]::Transparent
+    $backing.Stroke = Get-Brush '#E60B1220'
+    $backing.StrokeThickness = 5.2 * $scale
+    $backing.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $backing.IsHitTestVisible = $false
+    [System.Windows.Controls.Canvas]::SetLeft($backing, $left)
+    [System.Windows.Controls.Canvas]::SetTop($backing, $top)
+    [void]$visual.Children.Add($backing)
+
+    $rim = [System.Windows.Shapes.Rectangle]::new()
+    $rim.Width = $frameW * $scale
+    $rim.Height = $frameH * $scale
+    $rim.RadiusX = $radius
+    $rim.RadiusY = $radius
+    $rim.Fill = [System.Windows.Media.Brushes]::Transparent
+    $rim.Stroke = Get-Brush '#FFFFD769'
+    $rim.StrokeThickness = 3.0 * $scale
+    $rim.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $rim.IsHitTestVisible = $false
+    [System.Windows.Controls.Canvas]::SetLeft($rim, $left)
+    [System.Windows.Controls.Canvas]::SetTop($rim, $top)
+    [void]$visual.Children.Add($rim)
+
+    # Only the halo breathes; the gold contour stays perfectly steady around the control.
+    $breath = [System.Windows.Media.Animation.DoubleAnimation]::new(0.42, 0.94, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(1100)))
+    $breath.AutoReverse = $true
+    $breath.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+    $aura.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $breath)
+    return $visual
+}
+
+function Get-RegionTip([double]$CardCenterX, [double]$CardCenterY, [double]$Left, [double]$Top, [double]$Right, [double]$Bottom) {
+    # Nearest point on the outlined frame to the card centre. Outside the frame this is
+    # the perpendicular clamp, so a card to the left meets the middle of the left rim.
+    if ($CardCenterX -lt $Left -or $CardCenterX -gt $Right -or $CardCenterY -lt $Top -or $CardCenterY -gt $Bottom) {
+        return @{ X = [math]::Max($Left, [math]::Min($CardCenterX, $Right)); Y = [math]::Max($Top, [math]::Min($CardCenterY, $Bottom)) }
+    }
+    $toLeft = $CardCenterX - $Left; $toRight = $Right - $CardCenterX
+    $toTop = $CardCenterY - $Top; $toBottom = $Bottom - $CardCenterY
+    $nearest = [math]::Min([math]::Min($toLeft, $toRight), [math]::Min($toTop, $toBottom))
+    if ($nearest -eq $toLeft) { return @{ X = $Left; Y = $CardCenterY } }
+    if ($nearest -eq $toRight) { return @{ X = $Right; Y = $CardCenterY } }
+    if ($nearest -eq $toTop) { return @{ X = $CardCenterX; Y = $Top } }
+    return @{ X = $CardCenterX; Y = $Bottom }
+}
+
+function Get-CardPlacement([double]$RectX, [double]$RectY, [double]$RectW, [double]$RectH, [double]$CardW, [double]$CardH, [double]$Dx, [double]$Dy, $ExistingHints) {
+    # Four sides of the real element plus quiet screen corners. Prefer no overlap with
+    # the target or another caption, a short readable arrow and good orthogonal alignment.
+    $vx = [double]$script:VirtualLeft; $vy = [double]$script:VirtualTop
+    $edge = 24.0; $gap = 52.0
+    $minX = $vx + $edge; $maxX = [math]::Max($minX, $vx + $script:VirtualWidth - $CardW - $edge)
+    $minY = $vy + $edge; $maxY = [math]::Max($minY, $vy + $script:VirtualHeight - $CardH - $edge)
+    $tcx = $RectX + $RectW / 2.0; $tcy = $RectY + $RectH / 2.0; $tb = $RectY + $RectH; $tr = $RectX + $RectW
+    $candidates = @()
+    $candidates += @{ Name = 'above'; X = $tcx - $CardW / 2.0; Y = $RectY - $gap - $CardH; Pref = 0.0 }
+    $candidates += @{ Name = 'below'; X = $tcx - $CardW / 2.0; Y = $tb + $gap; Pref = 5.0 }
+    $candidates += @{ Name = 'right'; X = $tr + $gap; Y = $tcy - $CardH / 2.0; Pref = 3.0 }
+    $candidates += @{ Name = 'left'; X = $RectX - $gap - $CardW; Y = $tcy - $CardH / 2.0; Pref = 3.0 }
+    $candidates += @{ Name = 'corner-top-left'; X = $minX; Y = $minY; Pref = 6.0 }
+    $candidates += @{ Name = 'corner-top-right'; X = $maxX; Y = $minY; Pref = 6.0 }
+    $candidates += @{ Name = 'corner-bottom-left'; X = $minX; Y = $maxY; Pref = 6.0 }
+    $candidates += @{ Name = 'corner-bottom-right'; X = $maxX; Y = $maxY; Pref = 6.0 }
+
+    $best = $null; $bestScore = [double]::PositiveInfinity
+    foreach ($c in $candidates) {
+        $cx = [math]::Max($minX, [math]::Min($c.X + $Dx, $maxX))
+        $cy = [math]::Max($minY, [math]::Min($c.Y + $Dy, $maxY))
+        $frame = Get-TargetFrame $RectX $RectY $RectW $RectH
+        $tip = Get-RegionTip ($cx + $CardW / 2.0) ($cy + $CardH / 2.0) $frame.Left $frame.Top $frame.Right $frame.Bottom
+        $adx = $tip.X - ($cx + $CardW / 2.0); $ady = $tip.Y - ($cy + $CardH / 2.0)
+        if ([math]::Abs($adx) -lt 0.001 -and [math]::Abs($ady) -lt 0.001) { continue }
+        $txs = [double]::PositiveInfinity; $tys = [double]::PositiveInfinity
+        if ([math]::Abs($adx) -gt 0.000001) { $txs = ($CardW / 2.0) / [math]::Abs($adx) }
+        if ([math]::Abs($ady) -gt 0.000001) { $tys = ($CardH / 2.0) / [math]::Abs($ady) }
+        $t = [math]::Min($txs, $tys)
+        if ($t -ge 0.999) { continue }
+        $arrowLen = [math]::Sqrt($adx * $adx + $ady * $ady) * (1.0 - $t)
+        if ($arrowLen -lt 20.0) { continue }
+        $ix = [math]::Max(0.0, [math]::Min($cx + $CardW, $tr) - [math]::Max($cx, $RectX))
+        $iy = [math]::Max(0.0, [math]::Min($cy + $CardH, $tb) - [math]::Max($cy, $RectY))
+        $overlap = $ix * $iy
+        $otherOverlap = 0.0
+        foreach ($other in $ExistingHints) {
+            $ox = [math]::Max(0.0, [math]::Min($cx + $CardW, [double]$other.X + [double]$other.Width) - [math]::Max($cx, [double]$other.X))
+            $oy = [math]::Max(0.0, [math]::Min($cy + $CardH, [double]$other.Y + [double]$other.Height) - [math]::Max($cy, [double]$other.Y))
+            $otherOverlap += $ox * $oy
+        }
+        $orth = 0.0
+        if ($c.Name -eq 'above' -or $c.Name -eq 'below') { $orth = [math]::Abs(($cx + $CardW / 2.0) - $tcx) }
+        elseif ($c.Name -eq 'left' -or $c.Name -eq 'right') { $orth = [math]::Abs(($cy + $CardH / 2.0) - $tcy) }
+        # An overlap costs thousands; a clean adjacent candidate scores well under a thousand.
+        $score = $arrowLen + $orth * 0.22 + [double]$c.Pref + ($overlap + $otherOverlap) * 1000.0
+        if ($score -lt $bestScore) {
+            $bestScore = $score
+            $best = @{ X = $cx; Y = $cy; Side = $c.Name; ArrowLength = [math]::Round($arrowLen, 1) }
+        }
+    }
+    if ($null -eq $best) { throw 'No room for a caption arrow beside target_rect; provide an explicit x,y or arrow_from.' }
+    return $best
+}
+
 function Show-Hint($Cmd) {
     if (-not (Has-Value $Cmd 'text')) { throw 'text is required.' }
     $text = [string]$Cmd.text
@@ -237,15 +408,40 @@ function Show-Hint($Cmd) {
         $inputY = Get-Number $Cmd 'y' 0 -100000 100000
     }
     $anchor = 'top-center'
+    $hasAnchor = Has-Value $Cmd 'anchor'
     if (Has-Value $Cmd 'anchor') {
         $anchor = [string]$Cmd.anchor
         if ($anchor -notin @('top-left','top-center','top-right','center','bottom-left','bottom-center','bottom-right')) { throw 'Unknown anchor.' }
     }
 
+    $hasRect = $false
+    $rectX = 0.0; $rectY = 0.0; $rectW = 0.0; $rectH = 0.0
+    if (Has-Value $Cmd 'target_rect') {
+        $rect = $Cmd.target_rect
+        if ($null -eq $rect -or $rect -is [string] -or $rect -is [ValueType]) { throw 'target_rect must contain x, y, width and height.' }
+        $names = @($rect.PSObject.Properties | ForEach-Object { $_.Name })
+        if ($names.Count -ne 4 -or -not ($names -contains 'x' -and $names -contains 'y' -and $names -contains 'width' -and $names -contains 'height')) { throw 'target_rect must contain exactly x, y, width and height.' }
+        $rectX = [math]::Round((Get-Number $rect 'x' 0 -100000 100000))
+        $rectY = [math]::Round((Get-Number $rect 'y' 0 -100000 100000))
+        $rectW = [math]::Round((Get-Number $rect 'width' 1 1 100000))
+        $rectH = [math]::Round((Get-Number $rect 'height' 1 1 100000))
+        if ($rectW -lt 1 -or $rectH -lt 1) { throw 'target_rect width and height must be at least 1 pixel.' }
+        if ($rectX + $rectW -le $script:VirtualLeft -or $rectX -ge $script:VirtualLeft + $script:VirtualWidth -or $rectY + $rectH -le $script:VirtualTop -or $rectY -ge $script:VirtualTop + $script:VirtualHeight) { throw 'target_rect must overlap the desktop.' }
+        $hasRect = $true
+    }
+    $autoPlace = $false
+    if (Has-Value $Cmd 'placement') {
+        if ([string]$Cmd.placement -ne 'auto') { throw 'placement must be auto.' }
+        if (-not $hasRect) { throw 'placement: auto requires target_rect.' }
+        if ($hasX -or $hasAnchor) { throw 'placement: auto cannot be combined with anchor or x,y.' }
+        $autoPlace = $true
+    }
+    if ($hasRect -and -not $hasX -and -not $hasAnchor) { $autoPlace = $true }
+
     $hasToX = Has-Value $Cmd 'arrow_to_x'
     $hasToY = Has-Value $Cmd 'arrow_to_y'
     if ($hasToX -ne $hasToY) { throw 'Provide arrow_to_x and arrow_to_y together.' }
-    if (-not $hasToX -and ((Has-Value $Cmd 'arrow_from_x') -or (Has-Value $Cmd 'arrow_from_y'))) { throw 'arrow_from_x/arrow_from_y require arrow_to_x/arrow_to_y.' }
+    if (-not $hasToX -and -not $hasRect -and ((Has-Value $Cmd 'arrow_from_x') -or (Has-Value $Cmd 'arrow_from_y'))) { throw 'arrow_from_x/arrow_from_y require arrow_to_x/arrow_to_y or target_rect.' }
     $arrowToX = 0.0; $arrowToY = 0.0
     if ($hasToX) {
         $arrowToX = Get-Number $Cmd 'arrow_to_x' 0 -100000 100000
@@ -253,7 +449,7 @@ function Show-Hint($Cmd) {
     }
     $hasFrom = $false
     $arrowFromX = 0.0; $arrowFromY = 0.0
-    if ($hasToX) {
+    if ($hasToX -or $hasRect) {
         $hasFromX = Has-Value $Cmd 'arrow_from_x'
         $hasFromY = Has-Value $Cmd 'arrow_from_y'
         if ($hasFromX -ne $hasFromY) { throw 'Provide arrow_from_x and arrow_from_y together.' }
@@ -263,6 +459,7 @@ function Show-Hint($Cmd) {
             $arrowFromY = Get-Number $Cmd 'arrow_from_y' 0 -100000 100000
         }
     }
+    $hasArrow = $hasToX -or $hasRect
 
     if (-not $id) {
         do { $id = 'h' + $script:NextId; $script:NextId++ } while ($script:Hints.ContainsKey($id))
@@ -325,43 +522,59 @@ function Show-Hint($Cmd) {
     $vw = [double]$script:VirtualWidth
     $vh = [double]$script:VirtualHeight
     $edge = 24.0
-    $baseX = 0.0; $baseY = 0.0
-    if ($hasX) {
-        $baseX = $inputX
-        $baseY = $inputY
+    $placed = $null
+    if ($autoPlace) {
+        $otherHints = @($script:Hints.GetEnumerator() | Where-Object { $_.Key -ne $id } | ForEach-Object { $_.Value })
+        $placed = Get-CardPlacement $rectX $rectY $rectW $rectH $width $height $dx $dy $otherHints
+        $x = $placed.X
+        $y = $placed.Y
     } else {
-        switch ($anchor) {
-            'top-left'     { $baseX = $vx + $edge; $baseY = $vy + $edge }
-            'top-center'   { $baseX = $vx + ($vw - $width) / 2; $baseY = $vy + $edge }
-            'top-right'    { $baseX = $vx + $vw - $width - $edge; $baseY = $vy + $edge }
-            'center'       { $baseX = $vx + ($vw - $width) / 2; $baseY = $vy + ($vh - $height) / 2 }
-            'bottom-left'  { $baseX = $vx + $edge; $baseY = $vy + $vh - $height - $edge }
-            'bottom-center'{ $baseX = $vx + ($vw - $width) / 2; $baseY = $vy + $vh - $height - $edge }
-            'bottom-right' { $baseX = $vx + $vw - $width - $edge; $baseY = $vy + $vh - $height - $edge }
+        $baseX = 0.0; $baseY = 0.0
+        if ($hasX) {
+            $baseX = $inputX
+            $baseY = $inputY
+        } else {
+            switch ($anchor) {
+                'top-left'     { $baseX = $vx + $edge; $baseY = $vy + $edge }
+                'top-center'   { $baseX = $vx + ($vw - $width) / 2; $baseY = $vy + $edge }
+                'top-right'    { $baseX = $vx + $vw - $width - $edge; $baseY = $vy + $edge }
+                'center'       { $baseX = $vx + ($vw - $width) / 2; $baseY = $vy + ($vh - $height) / 2 }
+                'bottom-left'  { $baseX = $vx + $edge; $baseY = $vy + $vh - $height - $edge }
+                'bottom-center'{ $baseX = $vx + ($vw - $width) / 2; $baseY = $vy + $vh - $height - $edge }
+                'bottom-right' { $baseX = $vx + $vw - $width - $edge; $baseY = $vy + $vh - $height - $edge }
+            }
         }
+        $x = $baseX + $dx
+        $y = $baseY + $dy
+        $minX = $vx + 8.0
+        $minY = $vy + 8.0
+        $maxX = $vx + $vw - $width - 8.0
+        $maxY = $vy + $vh - $height - 8.0
+        if ($maxX -lt $minX) { $maxX = $minX }
+        if ($maxY -lt $minY) { $maxY = $minY }
+        $x = [math]::Max($minX, [math]::Min($x, $maxX))
+        $y = [math]::Max($minY, [math]::Min($y, $maxY))
     }
-    $x = $baseX + $dx
-    $y = $baseY + $dy
-    $minX = $vx + 8.0
-    $minY = $vy + 8.0
-    $maxX = $vx + $vw - $width - 8.0
-    $maxY = $vy + $vh - $height - 8.0
-    if ($maxX -lt $minX) { $maxX = $minX }
-    if ($maxY -lt $minY) { $maxY = $minY }
-    $x = [math]::Max($minX, [math]::Min($x, $maxX))
-    $y = [math]::Max($minY, [math]::Min($y, $maxY))
 
     $arrowResult = $null
     $arrowParts = $null
-    if ($hasToX) {
+    if ($hasArrow) {
+        $tipX = $arrowToX; $tipY = $arrowToY
+        if (-not $hasToX) {
+            # target_rect implies a real element. Aim at the nearest point of the actual gold
+            # contour, including when it is inset to remain visible at a desktop edge.
+            $frame = Get-TargetFrame $rectX $rectY $rectW $rectH
+            $tip = Get-RegionTip ($x + $width / 2.0) ($y + $height / 2.0) $frame.Left $frame.Top $frame.Right $frame.Bottom
+            $tipX = $tip.X; $tipY = $tip.Y
+        }
         $sx = 0.0; $sy = 0.0
         if ($hasFrom) {
             $sx = $arrowFromX; $sy = $arrowFromY
         } else {
             $cx = $x + $width / 2.0
             $cy = $y + $height / 2.0
-            $adx = $arrowToX - $cx
-            $ady = $arrowToY - $cy
+            $adx = $tipX - $cx
+            $ady = $tipY - $cy
             if ([math]::Abs($adx) -lt 0.0001 -and [math]::Abs($ady) -lt 0.0001) { throw 'Arrow target must differ from the card center.' }
             $txScale = [double]::PositiveInfinity
             $tyScale = [double]::PositiveInfinity
@@ -372,10 +585,10 @@ function Show-Hint($Cmd) {
             $sx = $cx + $adx * $t
             $sy = $cy + $ady * $t
         }
-        $arrowParts = New-ArrowGeometry $sx $sy $arrowToX $arrowToY
+        $arrowParts = New-ArrowGeometry $sx $sy $tipX $tipY
         $arrowResult = @{
             from_x = [int][math]::Round($sx); from_y = [int][math]::Round($sy)
-            to_x = [int][math]::Round($arrowToX); to_y = [int][math]::Round($arrowToY)
+            to_x = [int][math]::Round($tipX); to_y = [int][math]::Round($tipY)
         }
     }
 
@@ -385,6 +598,10 @@ function Show-Hint($Cmd) {
     $layer.Width = $script:Canvas.Width
     $layer.Height = $script:Canvas.Height
     $layer.IsHitTestVisible = $false
+    if ($hasRect) {
+        $outline = New-TargetHighlight $rectX $rectY $rectW $rectH
+        [void]$layer.Children.Add($outline)
+    }
     if ($null -ne $arrowParts) {
         [void]$layer.Children.Add($arrowParts.Halo)
         [void]$layer.Children.Add($arrowParts.Shaft)
@@ -405,11 +622,13 @@ function Show-Hint($Cmd) {
         ok = $true; action = 'show'; id = $id
         x = [int][math]::Round($x); y = [int][math]::Round($y); width = $width; height = $height
         count = $script:Hints.Count; ids = @($script:Hints.Keys)
-        positioning = $(if ($hasX) { 'absolute' } else { 'anchor:' + $anchor })
+        positioning = $(if ($autoPlace) { 'auto' } elseif ($hasX) { 'absolute' } else { 'anchor:' + $anchor })
         display = @{ virtual_left = $script:VirtualLeft; virtual_top = $script:VirtualTop; virtual_width = $script:VirtualWidth; virtual_height = $script:VirtualHeight; dpi_scale = $scale }
     }
+    if ($hasRect) { $result.target_rect = @{ x = [int]$rectX; y = [int]$rectY; width = [int]$rectW; height = [int]$rectH } }
+    if ($null -ne $placed) { $result.auto_side = $placed.Side; $result.auto_arrow_length = $placed.ArrowLength }
     if ($null -ne $arrowResult) { $result.arrow = $arrowResult }
-    Write-DaemonLog ("shown id={0} x={1} y={2} w={3} h={4} arrow={5} count={6}" -f $id, $result.x, $result.y, $width, $height, $hasToX, $script:Hints.Count)
+    Write-DaemonLog ("shown id={0} x={1} y={2} w={3} h={4} arrow={5} count={6} outline={7} side={8}" -f $id, $result.x, $result.y, $width, $height, $hasArrow, $script:Hints.Count, $hasRect, $(if ($null -eq $placed) { 'manual' } else { $placed.Side }))
     return $result
 }
 

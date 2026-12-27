@@ -34,6 +34,12 @@ test('MCP initialize and tools/list expose four overlay tools', async (t) => {
   const show = list.result.tools.find((tool) => tool.name === 'show');
   assert.deepEqual(show.inputSchema.required, ['text']);
   assert.equal(show.inputSchema.properties.text.maxLength, 1500);
+  assert.equal(show.inputSchema.properties.target_rect.required.join(','), 'x,y,width,height');
+  assert.equal(show.inputSchema.properties.target_rect.properties.width.minimum, 1);
+  assert.equal(show.inputSchema.properties.target_rect.additionalProperties, false);
+  assert.deepEqual(show.inputSchema.properties.placement.enum, ['auto']);
+  assert.match(show.description, /target_rect/);
+  assert.match(show.description, /outlines that region in gold/i);
   child.stdin.end();
   await new Promise((resolve) => { if (child.exitCode !== null) resolve(); else child.once('exit', resolve); });
 });
