@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Harness Overlay",
+    "description": "Adds local tools for teaching captions and arrows over Windows applications. Uses the local PowerShell helper; live execution is not yet verified in this environment.",
+    "detail": "docs/DETAIL.md"
+  }
+}

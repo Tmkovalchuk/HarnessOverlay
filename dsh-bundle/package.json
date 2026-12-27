@@ -1,0 +1,24 @@
+{
+  "name": "@local/harness-overlay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Windows teaching captions with optional arrows, exposed as MCP tools.",
+  "type": "module",
+  "exports": {
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "server.js",
+    "overlay-core.mjs",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

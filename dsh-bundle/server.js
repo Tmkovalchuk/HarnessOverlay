@@ -1,0 +1,115 @@
+// Minimal MCP stdio server (newline-delimited JSON-RPC 2.0), no external packages.
+import readline from 'node:readline';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { show, clear, close, status } from './overlay-core.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const projectRoot = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve(here, '..');
+const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const SERVER_INFO = { name: 'harness-overlay', title: 'Harness Overlay', version: '1.0.0' };
+
+const point = (name, description) => ({ type: 'number', description, minimum: -100000, maximum: 100000 });
+const TOOLS = [
+  {
+    name: 'show',
+    title: 'Show teaching overlay',
+    description: 'Show or update a non-interactive, always-on-top teaching caption with a dark backing card and an optional arrow over Windows applications. It never takes focus or blocks clicks. Coordinates are physical desktop pixels (the same global bounds reported by window tools); x,y is the card top-left. Omit x,y to place by anchor. The tool returns the actual clamped card bounds, so read them if position matters. Multiple hints can coexist; use clear or close when finished.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, required: ['text'],
+      properties: {
+        text: { type: 'string', minLength: 1, maxLength: 1500, description: 'Caption text shown on the card. Plain text; line breaks are allowed.' },
+        id: { type: 'string', pattern: '^[A-Za-z0-9_-]{1,32}$', description: 'Optional stable hint id to update an existing hint in place. Omit to create a new one.' },
+        x: point('x', 'Card left edge in physical desktop pixels. Must be paired with y; omit both to use anchor.'),
+        y: point('y', 'Card top edge in physical desktop pixels. Must be paired with x; omit both to use anchor.'),
+        anchor: { type: 'string', enum: ['top-left','top-center','top-right','center','bottom-left','bottom-center','bottom-right'], description: 'Placement when x,y are omitted. Default top-center.' },
+        dx: point('dx', 'Horizontal offset added after anchoring or x,y placement. Default 0.'),
+        dy: point('dy', 'Vertical offset added after anchoring or x,y placement. Default 0.'),
+        width: { type: 'number', minimum: 260, maximum: 900, description: 'Card width in pixels. Default 440.' },
+        font_size: { type: 'number', minimum: 14, maximum: 40, description: 'Caption font size in pixels. Default 21.' },
+        arrow_to_x: point('arrow_to_x', 'Arrow tip X coordinate (the UI control to point at). Pair with arrow_to_y. Omit for no arrow.'),
+        arrow_to_y: point('arrow_to_y', 'Arrow tip Y coordinate. Pair with arrow_to_x.'),
+        arrow_from_x: point('arrow_from_x', 'Optional explicit arrow tail X. By default the arrow starts on the card edge nearest the target.'),
+        arrow_from_y: point('arrow_from_y', 'Optional explicit arrow tail Y; pair with arrow_from_x.')
+      }
+    }
+  },
+  { name: 'clear', title: 'Clear overlays', description: 'Remove every teaching caption and arrow immediately. The overlay helper stays ready for a later show call.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'close', title: 'Close overlay helper', description: 'Remove every overlay and stop the background overlay helper. Call when the lesson is over or the user asks to close overlays. A later show call starts it again.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } },
+  { name: 'status', title: 'Overlay status', description: 'Report whether the overlay helper is running, whether it is visible, and the ids of active hints. Read-only; never starts the helper.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
+];
+
+function send(message) { process.stdout.write(JSON.stringify(message) + '\n'); }
+function ok(id, result) { send({ jsonrpc: '2.0', id, result }); }
+function fail(id, code, message) { send({ jsonrpc: '2.0', id, error: { code, message } }); }
+
+async function callTool(name, args) {
+  if (name === 'show') return await show(projectRoot, args || {});
+  if (name === 'clear') return await clear(projectRoot);
+  if (name === 'close') return await close(projectRoot);
+  if (name === 'status') return await status(projectRoot);
+  throw new Error('Unknown tool: ' + name);
+}
+
+function summarize(name, result) {
+  if (name === 'show') {
+    const arrow = result.arrow ? '; arrow ' + result.arrow.from_x + ',' + result.arrow.from_y + ' -> ' + result.arrow.to_x + ',' + result.arrow.to_y : '';
+    return 'Shown hint ' + result.id + ' at x=' + result.x + ', y=' + result.y + ', size=' + result.width + 'x' + result.height + arrow + '; active hints: ' + result.count + '. Positioning: ' + (result.positioning || 'absolute') + '.';
+  }
+  if (name === 'clear') return result.running ? 'Cleared ' + result.count + ' overlay hint(s); overlay helper is ready.' : 'No overlays to clear; overlay helper is not running.';
+  if (name === 'close') return result.running ? 'Overlay helper is still stopping.' : (result.stopped ? 'Overlays cleared and overlay helper stopped.' : 'Overlay helper is not running.');
+  return 'Overlay helper running=' + result.running + ', visible=' + result.visible + ', active hints=' + result.count + (result.ids && result.ids.length ? ' [' + result.ids.join(', ') + ']' : '') + '.';
+}
+
+async function handle(message) {
+  if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0' || typeof message.method !== 'string') {
+    if (message && message.id !== undefined) fail(message.id, -32600, 'Invalid Request');
+    return;
+  }
+  const { id, method, params } = message;
+  const isNotification = id === undefined || id === null;
+  try {
+    if (method === 'initialize') {
+      const requested = params && typeof params.protocolVersion === 'string' ? params.protocolVersion : '';
+      const protocolVersion = SUPPORTED_PROTOCOLS.includes(requested) ? requested : SUPPORTED_PROTOCOLS[0];
+      ok(id, { protocolVersion, capabilities: { tools: { listChanged: false } }, serverInfo: SERVER_INFO, instructions: 'Local Windows teaching overlays. Use show to point at controls, clear between steps, close when finished.' });
+    } else if (method.startsWith('notifications/')) {
+      return;
+    } else if (method === 'ping') {
+      if (!isNotification) ok(id, {});
+    } else if (method === 'tools/list') {
+      ok(id, { tools: TOOLS });
+    } else if (method === 'tools/call') {
+      const name = params && params.name;
+      const args = (params && params.arguments) || {};
+      if (!TOOLS.some((tool) => tool.name === name)) { fail(id, -32602, 'Unknown tool: ' + String(name)); return; }
+      try {
+        const result = await callTool(name, args);
+        ok(id, { content: [{ type: 'text', text: summarize(name, result) + '\n' + JSON.stringify(result) }], structuredContent: result, isError: false });
+      } catch (error) {
+        ok(id, { content: [{ type: 'text', text: 'Overlay error: ' + (error && error.message ? error.message : String(error)) }], isError: true });
+      }
+    } else if (method === 'resources/list') {
+      ok(id, { resources: [] });
+    } else if (method === 'prompts/list') {
+      ok(id, { prompts: [] });
+    } else if (!isNotification) {
+      fail(id, -32601, 'Method not found: ' + method);
+    }
+  } catch (error) {
+    if (!isNotification) fail(id, -32603, error && error.message ? error.message : String(error));
+  }
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let queue = Promise.resolve();
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  queue = queue.then(async () => {
+    let message;
+    try { message = JSON.parse(trimmed); } catch { fail(null, -32700, 'Parse error'); return; }
+    await handle(message);
+  }).catch((error) => { process.stderr.write(String(error && error.stack ? error.stack : error) + '\n'); });
+});
+rl.on('close', () => { queue.finally(() => process.exit(0)); });

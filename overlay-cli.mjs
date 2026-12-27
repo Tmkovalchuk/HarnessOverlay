@@ -1,0 +1,59 @@
+#!/usr/bin/env node
+// Manual CLI: same local temp IPC and rendering engine as the MCP server.
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { show, clear, close, status } from './dsh-bundle/overlay-core.mjs';
+
+const projectRoot = path.dirname(fileURLToPath(import.meta.url));
+function usage() {
+  return [
+    'Harness Overlay manual CLI',
+    '  node overlay-cli.mjs show --text "Текст подсказки" [options]',
+    '      --x N --y N              card top-left in desktop pixels (omit for anchor)',
+    '      --anchor top-center      top-left|top-center|top-right|center|bottom-left|bottom-center|bottom-right',
+    '      --dx N --dy N            offset after placement',
+    '      --width N                card width, 260..900 (default 440)',
+    '      --font-size N            14..40 (default 21)',
+    '      --id NAME                update an existing hint',
+    '      --arrow-to-x N --arrow-to-y N      draw arrow with tip at this point',
+    '      --arrow-from-x N --arrow-from-y N  optional explicit arrow tail',
+    '  node overlay-cli.mjs clear     remove hints, keep helper running',
+    '  node overlay-cli.mjs status    read state (never starts helper)',
+    '  node overlay-cli.mjs close     remove hints and stop helper',
+    '  Tip: wrap text in double quotes; inside PowerShell escape a literal quote as `" or use single quotes around the whole argument.'
+  ].join('\n');
+}
+function parseFlags(argv) {
+  const result = {};
+  const numeric = new Set(['x','y','dx','dy','width','font-size','arrow-to-x','arrow-to-y','arrow-from-x','arrow-from-y']);
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i];
+    if (!token.startsWith('--')) throw new Error('Unexpected argument: ' + token);
+    const key = token.slice(2);
+    if (key === 'help') { result.help = true; continue; }
+    if (i + 1 >= argv.length) throw new Error('Missing value for --' + key);
+    const value = argv[++i];
+    const jsKey = key.replace(/-/g, '_');
+    if (numeric.has(key)) {
+      if (value.trim() === '' || !Number.isFinite(Number(value))) throw new Error('--' + key + ' expects a number');
+      result[jsKey] = Number(value);
+    } else if (key === 'text' || key === 'id' || key === 'anchor') {
+      result[jsKey] = value;
+    } else throw new Error('Unknown option --' + key);
+  }
+  return result;
+}
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  let result;
+  if (command === 'show') {
+    const input = parseFlags(rest);
+    if (input.help) { console.log(usage()); return; }
+    result = await show(projectRoot, input);
+  } else if (command === 'clear') result = await clear(projectRoot);
+  else if (command === 'close') result = await close(projectRoot);
+  else if (command === 'status') result = await status(projectRoot);
+  else { console.error(usage()); process.exitCode = 2; return; }
+  console.log(JSON.stringify(result, null, 2));
+}
+main().catch((error) => { console.error('overlay: ' + (error && error.message ? error.message : String(error))); process.exitCode = 1; });

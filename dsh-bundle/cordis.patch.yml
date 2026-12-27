@@ -1,0 +1,16 @@
+# Local MCP bundle for Harness Overlay. Installed in the current DSH profile with plugin_manager install_bundle.
+# Paths below are absolute for this machine; replace them when installing the bundle elsewhere.
+- insert:
+    - id: harness-overlay
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: overlay
+        transport: stdio
+        command: 'C:\nvm4w\nodejs\node.exe'
+        args:
+          - 'C:/Users/Alexk/OneDrive/Документы/HarnessOverlay/dsh-bundle/server.js'
+          - 'C:/Users/Alexk/OneDrive/Документы/HarnessOverlay'
+        cwd: 'C:/Users/Alexk/OneDrive/Документы/HarnessOverlay/dsh-bundle'
+        startupTimeoutMs: 15000
+        toolCallTimeoutMs: 20000
+        failOnStartupError: true
