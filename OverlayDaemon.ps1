@@ -152,8 +152,10 @@ function New-ArrowGeometry([double]$X1, [double]$Y1, [double]$X2, [double]$Y2) {
 
     $haloGeo = [System.Windows.Media.StreamGeometry]::new()
     $hc = $haloGeo.Open()
+    # The halo follows the shaft only. The coloured head is drawn on top, so its point—not a
+    # rounded dark outline—ends exactly at the requested target coordinates.
     $hc.BeginFigure($start, $false, $false)
-    $hc.LineTo($tip, $true, $true)
+    $hc.LineTo($base, $true, $true)
     $hc.Close()
     $haloGeo.Freeze()
 
@@ -189,15 +191,23 @@ function New-ArrowGeometry([double]$X1, [double]$Y1, [double]$X2, [double]$Y2) {
     $shaft.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
     $shaft.IsHitTestVisible = $false
 
+    # Outline and fill are separate layers: a WPF stroke is painted over its fill and would
+    # otherwise hide the golden point behind a dark border.
+    $outline = [System.Windows.Shapes.Path]::new()
+    $outline.Data = $headGeo
+    $outline.Fill = Get-Brush '#E60B1220'
+    $outline.Stroke = Get-Brush '#E60B1220'
+    $outline.StrokeThickness = 2.6 * $scale
+    $outline.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $outline.IsHitTestVisible = $false
+
     $head = [System.Windows.Shapes.Path]::new()
     $head.Data = $headGeo
     $head.Fill = Get-Brush '#FFFFD166'
-    $head.Stroke = Get-Brush '#E60B1220'
-    $head.StrokeThickness = 2.6 * $scale
-    $head.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $head.StrokeThickness = 0
     $head.IsHitTestVisible = $false
 
-    return @{ Halo = $halo; Shaft = $shaft; Head = $head }
+    return @{ Halo = $halo; Shaft = $shaft; Outline = $outline; Head = $head }
 }
 
 function Show-Hint($Cmd) {
@@ -378,6 +388,7 @@ function Show-Hint($Cmd) {
     if ($null -ne $arrowParts) {
         [void]$layer.Children.Add($arrowParts.Halo)
         [void]$layer.Children.Add($arrowParts.Shaft)
+        [void]$layer.Children.Add($arrowParts.Outline)
         [void]$layer.Children.Add($arrowParts.Head)
     }
     [System.Windows.Controls.Canvas]::SetLeft($card, (Convert-X $x))

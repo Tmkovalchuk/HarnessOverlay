@@ -453,14 +453,21 @@ namespace HarnessOverlayApp
                 if (data.ContainsKey("running")) { try { running = Convert.ToBoolean(data["running"]); } catch { } }
                 if (data.ContainsKey("visible")) { try { visible = Convert.ToBoolean(data["visible"]); } catch { } }
                 var ids = data.ContainsKey("ids") ? data["ids"] as System.Collections.IEnumerable : null;
-                if (activeId != null)
+                if (ids != null && !(ids is string))
                 {
                     bool found = false;
-                    if (ids != null && !(ids is string)) { foreach (object id in ids) { if (Convert.ToString(id) == activeId) { found = true; break; } } }
-                    if (!found && activeId != null)
+                    string firstId = null;
+                    foreach (object id in ids)
                     {
-                        activeId = null;
-                        showButton.Text = "Показать подсказку";
+                        string value = Convert.ToString(id);
+                        if (firstId == null) firstId = value;
+                        if (activeId != null && value == activeId) { found = true; break; }
+                    }
+                    if (!found)
+                    {
+                        // Adopt a hint created by Harness so the panel can update or clear it in place.
+                        activeId = firstId;
+                        showButton.Text = activeId != null ? "Обновить подсказку" : "Показать подсказку";
                     }
                 }
             }
