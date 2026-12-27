@@ -5,3 +5,8 @@ dist/
 *.user
 __pycache__/
 *.pyc
+
+# Local proof screenshots contain desktop/chat context; keep them out of the public repository.
+docs/next-button-proof.png
+docs/fusion-gear-overlay.png
+docs/fusion-live-proof.png

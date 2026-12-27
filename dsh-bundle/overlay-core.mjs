@@ -39,9 +39,21 @@ export function validateShow(input) {
   const text = input.text.trim();
   if (!text) throw new Error('text must not be empty');
   if (text.length > 1500) throw new Error('text must be at most 1500 characters');
-  const allowed = new Set(['text','id','x','y','anchor','dx','dy','width','font_size','arrow_to_x','arrow_to_y','arrow_from_x','arrow_from_y','target_rect','placement']);
+  const allowed = new Set(['text','id','x','y','anchor','dx','dy','width','font_size','arrow_to_x','arrow_to_y','arrow_from_x','arrow_from_y','target_rect','placement','action_label','action_text']);
   for (const key of Object.keys(input)) if (!allowed.has(key)) throw new Error('Unknown field: ' + key);
   const p = { text };
+  const hasLabel = input.action_label !== undefined && input.action_label !== null;
+  const hasPrompt = input.action_text !== undefined && input.action_text !== null;
+  if (hasLabel !== hasPrompt) throw new Error('action_label and action_text must be provided together');
+  if (hasLabel) {
+    if (typeof input.action_label !== 'string' || typeof input.action_text !== 'string') throw new Error('action_label and action_text must be strings');
+    const label = input.action_label.trim();
+    const prompt = input.action_text.trim();
+    if (!label || label.length > 48 || /[\r\n]/.test(label)) throw new Error('action_label must be one line of 1 to 48 characters');
+    if (!prompt || prompt.length > 1500 || /[\r\n]/.test(prompt)) throw new Error('action_text must be one line of 1 to 1500 characters');
+    p.action_label = label;
+    p.action_text = prompt;
+  }
   if (input.id !== undefined) {
     if (typeof input.id !== 'string' || !/^[A-Za-z0-9_-]{1,32}$/.test(input.id)) throw new Error('id must match [A-Za-z0-9_-]{1,32}');
     p.id = input.id;

@@ -1,3 +1,4 @@
+// Acceptance: 10/10 together with mcp-contract (11/11 total) on 2026-12-28.
 // Executed: node --test tests\validation.test.mjs (pure, no helper process or IPC files).
 // Pure validation checks: this file does not start the overlay helper or write IPC files.
 import test from 'node:test';
@@ -48,6 +49,27 @@ test('invalid inputs are rejected without echoing caption text', () => {
       assert.equal(error.message.includes(secret), false);
       return true;
     });
+  }
+});
+
+test('optional action button trims label and fixed prompt without changing caption behavior', () => {
+  const parsed = validateShow({ text: 'Step 3', action_label: '  Далее →  ', action_text: '  дальше  ' });
+  assert.equal(parsed.action_label, 'Далее →');
+  assert.equal(parsed.action_text, 'дальше');
+  assert.equal(validateShow({ text: 'Plain' }).action_label, undefined);
+});
+
+test('action button fields reject incomplete or unsafe input without echoing the prompt', () => {
+  const secret = 'do-not-repeat-this-prompt';
+  const bad = [
+    { text: 'ok', action_label: 'Next' }, { text: 'ok', action_text: 'next' },
+    { text: 'ok', action_label: 42, action_text: secret }, { text: 'ok', action_label: 'Next', action_text: ['x'] },
+    { text: 'ok', action_label: '   ', action_text: 'next' }, { text: 'ok', action_label: 'Next', action_text: '   ' },
+    { text: 'ok', action_label: 'x'.repeat(49), action_text: 'next' }, { text: 'ok', action_label: 'Next', action_text: 'x'.repeat(1501) },
+    { text: 'ok', action_label: 'Next', action_text: secret + '\nsecond line' }, { text: 'ok', action_label: 'Next\rHidden', action_text: secret }
+  ];
+  for (const input of bad) {
+    assert.throws(() => validateShow(input), (error) => error instanceof Error && !error.message.includes(secret));
   }
 });
 

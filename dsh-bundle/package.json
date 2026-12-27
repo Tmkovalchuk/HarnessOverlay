@@ -1,6 +1,6 @@
 {
   "name": "@local/harness-overlay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Local Windows teaching captions with optional arrows, exposed as MCP tools.",
   "type": "module",

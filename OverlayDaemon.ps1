@@ -49,13 +49,89 @@ Add-Type -AssemblyName WindowsBase
 if (-not ('NativeOverlay' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 public static class NativeOverlay {
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hWnd, int command);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [StructLayout(LayoutKind.Sequential)] private struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] private struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public UIntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)] private struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)] private struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
+    private static IntPtr FindHarnessWindow() {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr unused) {
+            if (!IsWindowVisible(hWnd)) return true;
+            var title = new StringBuilder(512);
+            GetWindowText(hWnd, title, title.Capacity);
+            string value = title.ToString();
+            if (value.EndsWith("DeepSeek Harness", StringComparison.OrdinalIgnoreCase)) { found = hWnd; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    // Deliver the configured prompt to the visible Harness composer with ordinary user input.
+    // Nothing is read from the chat and no text is logged by the overlay.
+    public static bool SendToHarnessChat(string text) {
+        if (String.IsNullOrWhiteSpace(text)) return false;
+        IntPtr target = FindHarnessWindow();
+        if (target == IntPtr.Zero) return false;
+        if (IsIconic(target)) ShowWindowAsync(target, 9);
+        bool foreground = false;
+        for (int i = 0; i < 12; i++) {
+            SetForegroundWindow(target);
+            Thread.Sleep(100);
+            if (GetForegroundWindow() == target) { foreground = true; break; }
+        }
+        if (!foreground) return false;
+        RECT rect;
+        if (!GetWindowRect(target, out rect)) return false;
+        int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+        if (width < 640 || height < 480) return false;
+        // Harness Desktop composer: the empty input sits at the bottom of the conversation pane.
+        int x = rect.Left + (int)Math.Round(width * 0.609);
+        int y = rect.Top + (int)Math.Round(height * 0.884);
+        if (!SetCursorPos(x, y)) return false;
+        Thread.Sleep(90);
+        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(55);
+        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+        Thread.Sleep(240);
+        var keys = new List<INPUT>();
+        foreach (char ch in text) {
+            if (ch == '\r' || ch == '\n') continue;
+            keys.Add(new INPUT { type = 1, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = 0x0004 } });
+            keys.Add(new INPUT { type = 1, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = 0x0006 } });
+        }
+        if (keys.Count == 0) return false;
+        uint typed = SendInput((uint)keys.Count, keys.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+        if (typed != keys.Count) return false;
+        Thread.Sleep(220);
+        var enter = new INPUT[] {
+            new INPUT { type = 1, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = 0 } },
+            new INPUT { type = 1, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = 0x0002 } }
+        };
+        uint submitted = SendInput((uint)enter.Length, enter, Marshal.SizeOf(typeof(INPUT)));
+        Thread.Sleep(260);
+        return submitted == enter.Length;
+    }
 }
 '@
 }
@@ -93,6 +169,8 @@ $script:Timer = $null
 $script:Window = $null
 $script:Canvas = $null
 $script:Application = $null
+$script:ActionWindow = $null
+$script:ActionState = $null
 
 function Get-Brush([string]$Hex) {
     $brush = [System.Windows.Media.BrushConverter]::new().ConvertFromString($Hex)
@@ -123,11 +201,13 @@ function Remove-HintLayer([string]$Id) {
         if ($null -ne $entry.Layer) { [void]$script:Canvas.Children.Remove($entry.Layer) }
         $script:Hints.Remove($Id)
     }
+    if ($null -ne $script:ActionState -and $script:ActionState.Id -eq $Id) { Close-ActionWindow }
 }
 
 function Clear-Hints {
     $ids = @($script:Hints.Keys)
     foreach ($hintId in $ids) { Remove-HintLayer ([string]$hintId) }
+    Close-ActionWindow
     if ($null -ne $script:Window -and $script:Window.IsVisible) { $script:Window.Hide() }
 }
 
@@ -381,6 +461,112 @@ function Get-CardPlacement([double]$RectX, [double]$RectY, [double]$RectW, [doub
     return $best
 }
 
+function Close-ActionWindow {
+    $window = $script:ActionWindow
+    $script:ActionWindow = $null
+    $script:ActionState = $null
+    if ($null -ne $window) { try { $window.Close() } catch { } }
+}
+
+function Invoke-OverlayAction {
+    $state = $script:ActionState
+    if ($null -eq $state -or -not $state.Active -or $state.Busy) { return }
+    $state.Busy = $true
+    $sent = $false
+    try {
+        $state.Button.IsEnabled = $false
+        $state.Button.Content = 'Отправляю…'
+        $sent = [NativeOverlay]::SendToHarnessChat([string]$state.Text)
+    } catch { $sent = $false }
+    if ($sent) {
+        $state.Active = $false
+        $state.Sent = $true
+        $state.Busy = $false
+        try { $state.Window.Hide() } catch { }
+        Write-DaemonLog ("action sent id={0}" -f $state.Id)
+    } else {
+        $state.Busy = $false
+        $state.Button.Content = 'Не отправлено · повторить'
+        $state.Button.IsEnabled = $true
+        Write-DaemonLog ("action error id={0} code=E_SEND" -f $state.Id)
+    }
+}
+
+function Show-ActionButton([string]$Id, [string]$Label, [string]$Prompt, [int]$CardX, [int]$CardY, [int]$CardWidth, [int]$CardHeight) {
+    Close-ActionWindow
+    $scale = $script:DpiScale
+    $button = [System.Windows.Controls.Button]::new()
+    $button.Content = $Label
+    $button.FontFamily = [System.Windows.Media.FontFamily]::new('Segoe UI')
+    $button.FontSize = 21 * $scale
+    $button.FontWeight = [System.Windows.FontWeights]::SemiBold
+    $button.Foreground = Get-Brush '#FF122033'
+    $button.Background = Get-Brush '#FFFFD166'
+    $button.BorderBrush = Get-Brush '#FFFFE7A3'
+    $button.BorderThickness = [System.Windows.Thickness]::new(1.5)
+    $button.Padding = [System.Windows.Thickness]::new((24 * $scale), (11 * $scale), (24 * $scale), (12 * $scale))
+    $button.Cursor = [System.Windows.Input.Cursors]::Hand
+    $templateText = @'
+<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" TargetType="{x:Type Button}">
+  <Border x:Name="Chrome" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="13" Padding="{TemplateBinding Padding}">
+    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+  </Border>
+  <ControlTemplate.Triggers>
+    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Chrome" Property="Background" Value="#FFFFE394"/></Trigger>
+    <Trigger Property="IsPressed" Value="True"><Setter TargetName="Chrome" Property="Background" Value="#FFF2BE56"/></Trigger>
+    <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Chrome" Property="Opacity" Value="0.68"/></Trigger>
+  </ControlTemplate.Triggers>
+</ControlTemplate>
+'@
+    $button.Template = [System.Windows.Markup.XamlReader]::Parse($templateText)
+    $button.Measure([System.Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
+    $awDip = [math]::Ceiling($button.DesiredSize.Width)
+    $ahDip = [math]::Ceiling($button.DesiredSize.Height)
+    $aw = [int][math]::Ceiling($awDip / $scale)
+    $ah = [int][math]::Ceiling($ahDip / $scale)
+    $vx = [double]$script:VirtualLeft; $vy = [double]$script:VirtualTop
+    $vw = [double]$script:VirtualWidth; $vh = [double]$script:VirtualHeight
+    $gap = 10.0; $edge = 8.0
+    $side = 'right'
+    $x = $CardX + $CardWidth + $gap
+    $y = $CardY + $CardHeight - $ah
+    if ($x + $aw -gt $vx + $vw - $edge) {
+        $x = $CardX + $CardWidth - $aw
+        $y = $CardY + $CardHeight + $gap
+        $side = 'below'
+        if ($y + $ah -gt $vy + $vh - $edge) {
+            $y = $CardY - $ah - $gap
+            $side = 'above'
+        }
+    }
+    $minX = $vx + $edge; $maxX = [math]::Max($minX, $vx + $vw - $aw - $edge)
+    $minY = $vy + $edge; $maxY = [math]::Max($minY, $vy + $vh - $ah - $edge)
+    $x = [math]::Round([math]::Max($minX, [math]::Min($x, $maxX)))
+    $y = [math]::Round([math]::Max($minY, [math]::Min($y, $maxY)))
+    $window = [System.Windows.Window]::new()
+    $window.Title = 'Harness Overlay Action'
+    $window.WindowStyle = [System.Windows.WindowStyle]::None
+    $window.AllowsTransparency = $true
+    $window.Background = [System.Windows.Media.Brushes]::Transparent
+    $window.ResizeMode = [System.Windows.ResizeMode]::NoResize
+    $window.ShowInTaskbar = $false
+    $window.ShowActivated = $false
+    $window.Topmost = $true
+    $window.Focusable = $true
+    $window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::Manual
+    $window.Width = $awDip
+    $window.Height = $ahDip
+    $window.Left = $x * $scale
+    $window.Top = $y * $scale
+    $window.Content = $button
+    $state = @{ Id = $Id; Text = $Prompt; Label = $Label; Window = $window; Button = $button; X = [int]$x; Y = [int]$y; Width = $aw; Height = $ah; Side = $side; Active = $true; Busy = $false; Sent = $false }
+    $script:ActionWindow = $window
+    $script:ActionState = $state
+    $button.Add_Click({ try { Invoke-OverlayAction } catch { Write-DaemonLog 'action error code=E_HANDLER' } })
+    $window.Show()
+    return $state
+}
+
 function Show-Hint($Cmd) {
     if (-not (Has-Value $Cmd 'text')) { throw 'text is required.' }
     $text = [string]$Cmd.text
@@ -392,6 +578,20 @@ function Show-Hint($Cmd) {
     if (Has-Value $Cmd 'id') {
         $id = [string]$Cmd.id
         if ($id -notmatch '^[A-Za-z0-9_-]{1,32}$') { throw 'id must match [A-Za-z0-9_-]{1,32}.' }
+    }
+
+    $hasActionLabel = Has-Value $Cmd 'action_label'
+    $hasActionText = Has-Value $Cmd 'action_text'
+    if ($hasActionLabel -ne $hasActionText) { throw 'Provide action_label and action_text together.' }
+    $hasAction = $false
+    $actionLabel = ''
+    $actionText = ''
+    if ($hasActionLabel) {
+        $actionLabel = ([string]$Cmd.action_label).Trim()
+        $actionText = ([string]$Cmd.action_text).Trim()
+        if ([string]::IsNullOrWhiteSpace($actionLabel) -or $actionLabel.Length -gt 48 -or $actionLabel.IndexOfAny([char[]]@([char]13, [char]10)) -ge 0) { throw 'action_label must be one line of 1 to 48 characters.' }
+        if ([string]::IsNullOrWhiteSpace($actionText) -or $actionText.Length -gt 1500 -or $actionText.IndexOfAny([char[]]@([char]13, [char]10)) -ge 0) { throw 'action_text must be one line of 1 to 1500 characters.' }
+        $hasAction = $true
     }
 
     $width = [int][math]::Round((Get-Number $Cmd 'width' 440 260 900))
@@ -618,6 +818,11 @@ function Show-Hint($Cmd) {
     $script:Window.Topmost = $true
     [void]$script:Window.UpdateLayout()
 
+    $actionResult = $null
+    if ($hasAction) {
+        $actionResult = Show-ActionButton $id $actionLabel $actionText ([int][math]::Round($x)) ([int][math]::Round($y)) $width $height
+    }
+
     $result = @{
         ok = $true; action = 'show'; id = $id
         x = [int][math]::Round($x); y = [int][math]::Round($y); width = $width; height = $height
@@ -628,7 +833,8 @@ function Show-Hint($Cmd) {
     if ($hasRect) { $result.target_rect = @{ x = [int]$rectX; y = [int]$rectY; width = [int]$rectW; height = [int]$rectH } }
     if ($null -ne $placed) { $result.auto_side = $placed.Side; $result.auto_arrow_length = $placed.ArrowLength }
     if ($null -ne $arrowResult) { $result.arrow = $arrowResult }
-    Write-DaemonLog ("shown id={0} x={1} y={2} w={3} h={4} arrow={5} count={6} outline={7} side={8}" -f $id, $result.x, $result.y, $width, $height, $hasArrow, $script:Hints.Count, $hasRect, $(if ($null -eq $placed) { 'manual' } else { $placed.Side }))
+    if ($null -ne $actionResult) { $result.action_button = @{ label = $actionLabel; x = $actionResult.X; y = $actionResult.Y; width = $actionResult.Width; height = $actionResult.Height; side = $actionResult.Side } }
+    Write-DaemonLog ("shown id={0} x={1} y={2} w={3} h={4} arrow={5} count={6} outline={7} side={8} button={9}" -f $id, $result.x, $result.y, $width, $height, $hasArrow, $script:Hints.Count, $hasRect, $(if ($null -eq $placed) { 'manual' } else { $placed.Side }), $hasAction)
     return $result
 }
 
@@ -643,7 +849,12 @@ function Invoke-OverlayCommand($Cmd) {
             return @{ ok = $true; action = 'clear'; count = $n; running = $true; visible = $false }
         }
         'status' {
-            return @{ ok = $true; action = 'status'; running = $true; visible = [bool]$script:Hints.Count; count = $script:Hints.Count; ids = @($script:Hints.Keys) }
+            $state = @{ ok = $true; action = 'status'; running = $true; visible = [bool]$script:Hints.Count; count = $script:Hints.Count; ids = @($script:Hints.Keys) }
+            if ($null -ne $script:ActionState) {
+                $a = $script:ActionState
+                $state.action_button = @{ id = $a.Id; label = $a.Label; active = [bool]$a.Active; sent = [bool]$a.Sent; x = $a.X; y = $a.Y; width = $a.Width; height = $a.Height }
+            }
+            return $state
         }
         'close' {
             $n = $script:Hints.Count

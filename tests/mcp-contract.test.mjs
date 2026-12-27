@@ -1,4 +1,4 @@
-// Executed: node --test tests\mcp-contract.test.mjs (1/1 passed).
+// Executed: node --test tests\mcp-contract.test.mjs (1/1 passed; combined with validation.test.mjs: 11/11 on 2026-12-28).
 // Protocol-only check: does not call overlay tools and does not start the helper.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,6 +40,10 @@ test('MCP initialize and tools/list expose four overlay tools', async (t) => {
   assert.deepEqual(show.inputSchema.properties.placement.enum, ['auto']);
   assert.match(show.description, /target_rect/);
   assert.match(show.description, /outlines that region in gold/i);
+  assert.match(show.description, /action_label/);
+  assert.equal(show.inputSchema.properties.action_label.maxLength, 48);
+  assert.equal(show.inputSchema.properties.action_text.maxLength, 1500);
+  assert.equal(show.inputSchema.properties.action_text.pattern, '^[^\\r\\n]+$');
   child.stdin.end();
   await new Promise((resolve) => { if (child.exitCode !== null) resolve(); else child.once('exit', resolve); });
 });

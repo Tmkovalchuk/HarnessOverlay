@@ -19,6 +19,8 @@ function usage() {
     '      --arrow-from-x N --arrow-from-y N  optional explicit arrow tail',
     '      --target-rect X,Y,W,H    outline a real UI region in gold and point an arrow at its frame; hints without anchor/x,y are placed beside it automatically',
     '      --placement auto         explicit automatic placement beside target_rect (already the default); anchor/x,y override it manually',
+    '      --action-label "Далее"   optional real button next to the caption',
+    '      --action-text "дальше"  single-line message the button types into the current DeepSeek Harness chat and submits (requires --action-label)',
     '  node overlay-cli.mjs clear     remove hints, keep helper running',
     '  node overlay-cli.mjs status    read state (never starts helper)',
     '  node overlay-cli.mjs close     remove hints and stop helper',
@@ -43,7 +45,7 @@ function parseFlags(argv) {
       const parts = value.split(',').map(part => part.trim());
       if (parts.length !== 4 || parts.some(part => part === '' || !Number.isFinite(Number(part)))) throw new Error('--target-rect expects X,Y,W,H as four numbers');
       result.target_rect = { x: Number(parts[0]), y: Number(parts[1]), width: Number(parts[2]), height: Number(parts[3]) };
-    } else if (key === 'text' || key === 'id' || key === 'anchor' || key === 'placement') {
+    } else if (key === 'text' || key === 'id' || key === 'anchor' || key === 'placement' || key === 'action-label' || key === 'action-text') {
       result[jsKey] = value;
     } else throw new Error('Unknown option --' + key);
   }
