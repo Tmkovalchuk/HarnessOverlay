@@ -41,6 +41,13 @@ namespace HarnessOverlayApp
         private Timer pickTimer;
         private Timer statusTimer;
         private PickSurface pickSurface;
+        private readonly VoiceClient voice;
+        private PillButton voiceButton;
+        private VoiceMeter voiceMeter;
+        private Label voiceStatus;
+        private bool voiceReady;
+        private bool voiceListening;
+        private bool voiceErrorPending;
         private bool picking;
         private bool suppressArrowPrompt;
         private bool mutating;
@@ -51,14 +58,16 @@ namespace HarnessOverlayApp
         private string activeId;
         private const int HotkeyToggle = 0x484F;
         private const int HotkeyClear = 0x484C;
+        private const int HotkeyVoice = 0x4856;
         private const string DefaultText = "Нажмите «Далее», чтобы перейти к следующему шагу.";
 
         public MainForm()
         {
             projectRoot = Application.StartupPath;
             bridge = new OverlayBridge(Path.Combine(projectRoot, "app"));
+            voice = new VoiceClient(projectRoot); voice.Message += OnVoiceMessage;
             Text = "Harness Overlay";
-            ClientSize = new Size(1100, 842);
+            ClientSize = new Size(1100, 924);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -82,6 +91,7 @@ namespace HarnessOverlayApp
             BuildAppearance();
             BuildArrow();
             BuildFooter();
+            BuildVoicePanel();
             BuildSidebar();
             BuildTrayAndTimers();
 
@@ -362,6 +372,206 @@ namespace HarnessOverlayApp
             Controls.Add(feedbackLabel);
         }
 
+        private void BuildVoicePanel()
+        {
+            var panel = new RoundedPanel();
+            panel.Bounds = new Rectangle(38, 818, 1024, 88);
+            panel.FillColor = Color.FromArgb(15, 29, 46); panel.BorderColor = Color.FromArgb(39, 74, 93); panel.Radius = 17;
+            Controls.Add(panel);
+            var caption = new Label();
+            caption.Text = "ГОЛОСОВОЙ ПОМОЩНИК  ·  РУССКАЯ РЕЧЬ"; caption.AutoSize = true; caption.Location = new Point(22, 11);
+            caption.Font = new Font("Segoe UI Semibold", 8.25F, FontStyle.Regular, GraphicsUnit.Point);
+            caption.ForeColor = Palette.Gold; caption.BackColor = Color.Transparent;
+            panel.Controls.Add(caption);
+            voiceStatus = new Label();
+            voiceStatus.Text = "Подготовка локального распознавания…"; voiceStatus.AutoSize = false;
+            voiceStatus.Bounds = new Rectangle(22, 36, 636, 34); voiceStatus.AutoEllipsis = true; voiceStatus.TextAlign = ContentAlignment.MiddleLeft;
+            voiceStatus.Font = new Font("Segoe UI Semibold", 10F, FontStyle.Regular, GraphicsUnit.Point);
+            voiceStatus.ForeColor = Palette.TextSoft; voiceStatus.BackColor = Color.Transparent;
+            panel.Controls.Add(voiceStatus);
+            voiceMeter = new VoiceMeter(); voiceMeter.Bounds = new Rectangle(674, 32, 96, 32); panel.Controls.Add(voiceMeter);
+            voiceButton = new PillButton();
+            voiceButton.Bounds = new Rectangle(788, 21, 214, 46); voiceButton.Text = "Подготовка голоса…"; voiceButton.Radius = 12;
+            voiceButton.Font = new Font("Segoe UI Semibold", 10.5F, FontStyle.Regular, GraphicsUnit.Point);
+            voiceButton.Activated += delegate { ToggleVoice(); };
+            panel.Controls.Add(voiceButton); StyleVoiceButton(false, false, false);
+            tips.SetToolTip(voiceButton, "Включить или выключить микрофон (Ctrl + Alt + V). Речь распознаётся локально, на этом компьютере.");
+        }
+
+        private void SetVoiceStatus(string text, Color color)
+        {
+            if (voiceStatus == null || voiceStatus.IsDisposed) return;
+            voiceStatus.Text = text; voiceStatus.ForeColor = color; voiceStatus.Invalidate();
+        }
+
+        private void StyleVoiceButton(bool enabled, bool active, bool error)
+        {
+            if (voiceButton == null || voiceButton.IsDisposed) return;
+            voiceButton.Enabled = enabled;
+            if (!enabled)
+            {
+                voiceButton.FillColor = Palette.SurfaceRaised; voiceButton.GradientTo = Palette.SurfaceRaised;
+                voiceButton.HoverColor = Palette.SurfaceRaised; voiceButton.PressColor = Palette.SurfaceRaised;
+                voiceButton.BorderColor = Palette.Border; voiceButton.TextColor = Palette.Muted;
+            }
+            else if (active)
+            {
+                voiceButton.FillColor = Color.FromArgb(24, 61, 66); voiceButton.GradientTo = Color.FromArgb(24, 61, 66);
+                voiceButton.HoverColor = Color.FromArgb(31, 79, 83); voiceButton.PressColor = Color.FromArgb(20, 52, 58);
+                voiceButton.BorderColor = Palette.Gold; voiceButton.TextColor = Palette.Gold;
+            }
+            else
+            {
+                voiceButton.FillColor = Palette.SurfaceRaised; voiceButton.GradientTo = Palette.SurfaceRaised;
+                voiceButton.HoverColor = Palette.Border; voiceButton.PressColor = Palette.BorderSoft;
+                voiceButton.BorderColor = error ? Palette.Red : Palette.CyanSoft; voiceButton.TextColor = error ? Palette.Red : Palette.CyanBright;
+            }
+            voiceButton.BorderWidth = 1.15f; voiceButton.Invalidate();
+        }
+
+        private void StartVoiceWorker()
+        {
+            if (closing) return;
+            voiceReady = false; voiceListening = false; voiceErrorPending = false;
+            if (voiceMeter != null) voiceMeter.SetInput(0f, false);
+            voiceButton.Text = "Запускаю голос…"; StyleVoiceButton(false, false, false);
+            SetVoiceStatus("Запускаю локальный голосовой помощник…", Palette.Gold);
+            if (!voice.Start())
+            {
+                voiceButton.Text = "Повторить запуск"; StyleVoiceButton(true, false, true);
+            }
+        }
+
+        private void ToggleVoice()
+        {
+            if (closing || voiceButton == null || !voiceButton.Enabled) return;
+            if (!voice.Running) { StartVoiceWorker(); return; }
+            if (!voiceReady) return;
+            voiceErrorPending = false;
+            if (voiceListening)
+            {
+                voiceButton.Text = "Выключаю…"; StyleVoiceButton(false, false, false);
+                SetVoiceStatus("Выключаю микрофон…", Palette.TextSoft); voice.Send("stop");
+            }
+            else
+            {
+                voiceButton.Text = "Включаю…"; StyleVoiceButton(false, false, false);
+                SetVoiceStatus("Открываю микрофон…", Palette.Gold); voice.Send("start");
+            }
+        }
+
+        private static string VoiceText(Dictionary<string, object> data, string key)
+        {
+            object value; return data.TryGetValue(key, out value) && value != null ? Convert.ToString(value) : "";
+        }
+
+        private static double VoiceNumber(Dictionary<string, object> data, string key)
+        {
+            object value; double number;
+            if (data.TryGetValue(key, out value) && value != null && double.TryParse(Convert.ToString(value), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out number)) return number;
+            return 0;
+        }
+
+        private void OnVoiceMessage(Dictionary<string, object> data)
+        {
+            if (closing || data == null) return;
+            string kind = VoiceText(data, "event");
+            if (kind == "level")
+            {
+                if (!voiceListening) return;
+                float energy = (float)VoiceNumber(data, "value");
+                try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(delegate { try { if (!closing && voiceMeter != null) voiceMeter.SetInput(energy, voiceListening); } catch { } })); } catch { }
+                return;
+            }
+            try
+            {
+                if (IsHandleCreated && InvokeRequired) BeginInvoke(new Action(delegate { ApplyVoiceEvent(kind, data); }));
+                else ApplyVoiceEvent(kind, data);
+            }
+            catch { }
+        }
+
+        private void ApplyVoiceEvent(string kind, Dictionary<string, object> data)
+        {
+            if (closing || voiceButton == null || voiceButton.IsDisposed) return;
+            if (kind == "loading")
+            {
+                voiceReady = false; voiceListening = false; voiceErrorPending = false; voiceMeter.SetInput(0f, false);
+                voiceButton.Text = "Подготовка голоса…"; StyleVoiceButton(false, false, false);
+                SetVoiceStatus("Загружаю русскую модель Whisper…", Palette.Gold);
+            }
+            else if (kind == "ready")
+            {
+                voiceReady = true; voiceListening = false; voiceErrorPending = false; voiceMeter.SetInput(0f, false);
+                voiceButton.Text = "Включить голос"; StyleVoiceButton(true, false, false);
+                SetVoiceStatus("Готова слушать · Whisper base · русский язык · локально", Palette.CyanSoft);
+            }
+            else if (kind == "listening")
+            {
+                voiceReady = true; voiceListening = true; voiceErrorPending = false;
+                voiceButton.Text = "Выключить голос"; StyleVoiceButton(true, true, false);
+                SetVoiceStatus("Слушаю… задайте вопрос вслух", Palette.Green); voiceMeter.SetInput(0.04f, true);
+            }
+            else if (kind == "speech_start")
+            {
+                voiceErrorPending = false; SetVoiceStatus("Слышу речь…", Palette.CyanBright);
+            }
+            else if (kind == "transcribing")
+            {
+                SetVoiceStatus("Распознаю русскую речь…", Palette.CyanSoft);
+            }
+            else if (kind == "speech")
+            {
+                voiceErrorPending = false;
+                string text = VoiceText(data, "text"); long ms = (long)Math.Round(VoiceNumber(data, "stt_ms"));
+                SetVoiceStatus("«" + text + "»  ·  " + ms.ToString() + " мс", Palette.TextSoft);
+            }
+            else if (kind == "thinking")
+            {
+                SetVoiceStatus("Думаю над ответом через DeepSeek Harness…", Palette.Gold);
+            }
+            else if (kind == "answer")
+            {
+                voiceErrorPending = false; string source = VoiceText(data, "source"); string answer = VoiceText(data, "text");
+                if (source == "local")
+                {
+                    string expression = VoiceText(data, "expression"); long ms = (long)Math.Round(VoiceNumber(data, "total_ms"));
+                    SetVoiceStatus("Готово за " + ms.ToString() + " мс · локально: " + expression + " = " + answer, Palette.Green);
+                }
+                else if (source == "command") SetVoiceStatus("Команда выполнена · " + answer, Palette.Green);
+                else
+                {
+                    double ms = VoiceNumber(data, "total_ms"); string time = (ms / 1000.0).ToString("0.0");
+                    SetVoiceStatus("Ответ DeepSeek Harness готов за " + time + " с · " + answer, Palette.Green);
+                }
+            }
+            else if (kind == "idle")
+            {
+                if (voiceListening) SetVoiceStatus("Слушаю… задайте вопрос вслух", Palette.Green);
+            }
+            else if (kind == "error")
+            {
+                voiceErrorPending = true; string message = VoiceText(data, "message");
+                SetVoiceStatus(message.Length > 0 ? message : "Голосовой помощник сообщил об ошибке.", Palette.Red);
+                if (!voiceReady) { voiceButton.Text = "Повторить запуск"; StyleVoiceButton(true, false, true); }
+            }
+            else if (kind == "stopped")
+            {
+                voiceListening = false; voiceMeter.SetInput(0f, false);
+                if (voiceReady)
+                {
+                    voiceButton.Text = "Включить голос"; StyleVoiceButton(true, false, voiceErrorPending);
+                    if (!voiceErrorPending) SetVoiceStatus("Микрофон выключен · нажмите «Включить голос»", Palette.TextSoft);
+                }
+            }
+            else if (kind == "exited")
+            {
+                voiceReady = false; voiceListening = false; voiceMeter.SetInput(0f, false);
+                voiceButton.Text = "Запустить голос"; StyleVoiceButton(true, false, voiceErrorPending);
+                if (!voiceErrorPending) SetVoiceStatus(VoiceText(data, "message"), Palette.Gold);
+            }
+        }
+
         private void BuildSidebar()
         {
             Controls.Add(Caption("ПРЕДПРОСМОТР", 684, 129));
@@ -377,11 +587,11 @@ namespace HarnessOverlayApp
 
             Controls.Add(Caption("ГОРЯЧИЕ КЛАВИШИ", 684, 407));
             var shortcuts = new ShortcutCard();
-            shortcuts.Bounds = new Rectangle(684, 431, 378, 174);
+            shortcuts.Bounds = new Rectangle(684, 431, 378, 209);
             Controls.Add(shortcuts);
 
             var note = new RoundedPanel();
-            note.Bounds = new Rectangle(684, 621, 378, 97);
+            note.Bounds = new Rectangle(684, 656, 378, 97);
             note.FillColor = Color.FromArgb(17, 31, 48); note.BorderColor = Color.FromArgb(44, 67, 92); note.Radius = 15;
             Controls.Add(note);
             var noteTitle = new Label();
@@ -755,8 +965,9 @@ namespace HarnessOverlayApp
             {
                 bool h = NativeMethods.RegisterHotKey(Handle, HotkeyToggle, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.H);
                 bool l = NativeMethods.RegisterHotKey(Handle, HotkeyClear, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.L);
+                bool v = NativeMethods.RegisterHotKey(Handle, HotkeyVoice, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.V);
                 hotkeysRegistered = true;
-                if (!h || !l) { /* The buttons remain available if another application owns a shortcut. */ }
+                if (!h || !l || !v) { /* The buttons remain available if another application owns a shortcut. */ }
             }
         }
 
@@ -766,6 +977,7 @@ namespace HarnessOverlayApp
             {
                 NativeMethods.UnregisterHotKey(Handle, HotkeyToggle);
                 NativeMethods.UnregisterHotKey(Handle, HotkeyClear);
+                NativeMethods.UnregisterHotKey(Handle, HotkeyVoice);
                 hotkeysRegistered = false;
             }
             base.OnHandleDestroyed(e);
@@ -778,6 +990,7 @@ namespace HarnessOverlayApp
                 int id = m.WParam.ToInt32();
                 if (id == HotkeyToggle) { TogglePanel(); return; }
                 if (id == HotkeyClear) { if (!picking && !mutating) { var ignored = ClearOverlayAsync(); } return; }
+                if (id == HotkeyVoice) { ToggleVoice(); return; }
             }
             base.WndProc(ref m);
         }
@@ -832,6 +1045,7 @@ namespace HarnessOverlayApp
             base.OnShown(e);
             // Register with the notification area once the window and message loop are live.
             if (tray != null) tray.Visible = true;
+            StartVoiceWorker();
             statusTimer.Start();
             await RefreshStatus(true);
             textBox.Focus();
@@ -844,6 +1058,7 @@ namespace HarnessOverlayApp
             statusTimer.Stop(); pickTimer.Stop();
             picking = false; ClosePickSurface();
             if (tray != null) tray.Visible = false;
+            try { if (voice != null) voice.Stop(); } catch { }
             try { bridge.Call("close", null); } catch { }
             base.OnFormClosing(e);
         }
@@ -856,6 +1071,7 @@ namespace HarnessOverlayApp
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
             if (trayMenu != null) trayMenu.Dispose();
             if (ownedIcon != null) ownedIcon.Dispose();
+            try { if (voice != null) voice.Dispose(); } catch { }
             tips.Dispose();
             base.OnFormClosed(e);
         }

@@ -490,6 +490,7 @@ namespace HarnessOverlayApp
             Font = new Font("Segoe UI", 9.25F, FontStyle.Regular, GraphicsUnit.Point);
             rows = new string[][] {
                 new string[] { "Ctrl + Enter", "Показать или обновить" },
+                new string[] { "Ctrl + Alt + V", "Включить / выключить голос" },
                 new string[] { "Ctrl + Alt + H", "Свернуть или открыть панель" },
                 new string[] { "Ctrl + Alt + L", "Скрыть все подсказки" },
                 new string[] { "Esc", "Отменить выбор стрелки" }

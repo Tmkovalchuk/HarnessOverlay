@@ -3,4 +3,5 @@ app/.runtime-test/
 dist/
 *.tmp
 *.user
-
+__pycache__/
+*.pyc
