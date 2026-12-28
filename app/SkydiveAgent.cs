@@ -17,7 +17,7 @@ namespace HarnessOverlayApp
     {
         private const string Endpoint = "https://api.deepseek.com/chat/completions";
         private const string ModelId = "deepseek-flash";
-        private const int MaxSteps = 10;
+        private const int MaxSteps = 30; // Auto-continuous execution until done or user stop
 
         private readonly string projectRoot;
         private readonly string logPath;
@@ -343,7 +343,10 @@ namespace HarnessOverlayApp
                     Emit(SkydiveVisualState.Thinking, actMode ? ("Шаг " + step + " · Смотрю экран…") : "Смотрю экран…");
 
                     if (step > 1)
+                    {
                         SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
+                        await Task.Delay(45, ct);
+                    }
 
                     ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
                     if (String.IsNullOrEmpty(primaryProcess) && !String.IsNullOrEmpty(snap.ProcessName)) primaryProcess = snap.ProcessName;
@@ -466,6 +469,26 @@ namespace HarnessOverlayApp
                         }
                         history.Add("Step " + step + ": " + name + " '" + lbl + "' at (" + tx + "," + ty + ") -> " + (ok ? (verified ? "verified changed" : "WARNING NO SCREEN CHANGE (click likely missed, adjust coordinates or try shortcut)") : "cancelled"));
                         if (!ok) break;
+                    }
+                    else if (name == "drag")
+                    {
+                        int nx1 = GetInt(args, "x1", -1), ny1 = GetInt(args, "y1", -1);
+                        int nx2 = GetInt(args, "x2", -1), ny2 = GetInt(args, "y2", -1);
+                        if (nx1 >= 0 && ny1 >= 0 && nx2 >= 0 && ny2 >= 0)
+                        {
+                            int px1 = snap.ScreenLeft + (int)Math.Round(nx1 * snap.ScreenWidth / 1000.0);
+                            int py1 = snap.ScreenTop + (int)Math.Round(ny1 * snap.ScreenHeight / 1000.0);
+                            int px2 = snap.ScreenLeft + (int)Math.Round(nx2 * snap.ScreenWidth / 1000.0);
+                            int py2 = snap.ScreenTop + (int)Math.Round(ny2 * snap.ScreenHeight / 1000.0);
+                            string lbl = GetStr(args, "label");
+                            Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Веду мышью (" + apiMs + " мс)");
+                            bool mouseWins;
+                            bool ok = SkydiveNative.GlideAndDrag(px1, py1, px2, py2, ct, out mouseWins);
+                            if (mouseWins) { Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью"); break; }
+                            if (ok) verifiedChanges++;
+                            Log("STEP " + step + " EXEC drag (" + px1 + "," + py1 + ")->(" + px2 + "," + py2 + ") ok=" + ok);
+                            history.Add("Step " + step + ": drag '" + lbl + "' (" + nx1 + "," + ny1 + ")->(" + nx2 + "," + ny2 + ") -> " + (ok ? "ok" : "fail"));
+                        }
                     }
                     else if (name == "type_text")
                     {
@@ -636,7 +659,7 @@ namespace HarnessOverlayApp
                 { "model", ModelId },
                 { "thinking", new Dictionary<string, object> { { "type", "disabled" } } },
                 { "tool_choice", "required" },
-                { "max_tokens", 220 },
+                { "max_tokens", 280 },
                 { "temperature", 0.1 },
                 { "messages", new object[]
                     {
@@ -711,51 +734,68 @@ namespace HarnessOverlayApp
                 list.Add(ToolDef("click", "Left-click a UI element by mark number or normalized x,y (0-1000).",
                     new Dictionary<string, object>
                     {
+                        { "reason", Prop("string", "1 short sentence: what is on screen right now and why this exact click is next") },
                         { "mark", Prop("integer", "Yellow mark number if available") },
                         { "x", Prop("integer", "Normalized X (0-1000)") },
                         { "y", Prop("integer", "Normalized Y (0-1000)") },
                         { "label", Prop("string", "Short Russian name of element") }
-                    }, new string[0]));
+                    }, new[] { "reason" }));
+
+                list.Add(ToolDef("drag", "Click-and-drag from (x1,y1) to (x2,y2) in normalized 0-1000 coords (for drawing, sliders, selection).",
+                    new Dictionary<string, object>
+                    {
+                        { "reason", Prop("string", "1 short sentence why dragging here") },
+                        { "x1", Prop("integer", "Start normalized X (0-1000)") },
+                        { "y1", Prop("integer", "Start normalized Y (0-1000)") },
+                        { "x2", Prop("integer", "End normalized X (0-1000)") },
+                        { "y2", Prop("integer", "End normalized Y (0-1000)") },
+                        { "label", Prop("string", "Short Russian description") }
+                    }, new[] { "reason", "x1", "y1", "x2", "y2" }));
 
                 list.Add(ToolDef("double_click", "Double-click a UI element.",
                     new Dictionary<string, object>
                     {
+                        { "reason", Prop("string", "Why double-clicking") },
                         { "mark", Prop("integer", "Yellow mark number") },
                         { "x", Prop("integer", "Normalized X (0-1000)") },
                         { "y", Prop("integer", "Normalized Y (0-1000)") },
                         { "label", Prop("string", "Element name") }
-                    }, new string[0]));
+                    }, new[] { "reason" }));
 
                 list.Add(ToolDef("right_click", "Right-click a UI element.",
                     new Dictionary<string, object>
                     {
+                        { "reason", Prop("string", "Why right-clicking") },
                         { "mark", Prop("integer", "Yellow mark number") },
                         { "x", Prop("integer", "Normalized X (0-1000)") },
                         { "y", Prop("integer", "Normalized Y (0-1000)") },
                         { "label", Prop("string", "Element name") }
-                    }, new string[0]));
+                    }, new[] { "reason" }));
 
                 list.Add(ToolDef("type_text", "Type text into the currently focused field.",
                     new Dictionary<string, object>
                     {
+                        { "reason", Prop("string", "Why typing this text") },
                         { "text", Prop("string", "Text to type") },
                         { "press_enter", Prop("boolean", "Press Enter after typing") }
-                    }, new[] { "text" }));
+                    }, new[] { "reason", "text" }));
 
-                list.Add(ToolDef("press_key", "Press a keyboard key or shortcut (e.g. 'c', 'enter', 'ctrl+s', 'esc').",
+                list.Add(ToolDef("press_key", "Press a keyboard key or shortcut (e.g. 'c', 'r', 'e', 'enter', 'ctrl+s', 'esc').",
                     new Dictionary<string, object>
                     {
+                        { "reason", Prop("string", "Why pressing this key") },
                         { "key", Prop("string", "Key or combo") }
-                    }, new[] { "key" }));
+                    }, new[] { "reason", "key" }));
 
                 list.Add(ToolDef("scroll", "Scroll the mouse wheel up or down.",
                     new Dictionary<string, object>
                     {
+                        { "reason", Prop("string", "Why scrolling") },
                         { "direction", Prop("string", "up or down") },
                         { "amount", Prop("integer", "Notches 1-10") }
-                    }, new[] { "direction" }));
+                    }, new[] { "reason", "direction" }));
 
-                list.Add(ToolDef("done", "Finish the task when the user's goal is achieved.",
+                list.Add(ToolDef("done", "Finish the task ONLY when the user's goal is visibly complete on screen.",
                     new Dictionary<string, object>
                     {
                         { "summary", Prop("string", "Short Russian summary of what was done") }

@@ -327,6 +327,12 @@ namespace HarnessOverlayApp
             catch { }
         }
 
+        private static readonly HashSet<string> IgnoredShellProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ClickToDo", "SearchHost", "StartMenuExperienceHost", "ShellExperienceHost",
+            "TextInputHost", "ScreenClippingHost", "LockApp", "ApplicationFrameHost"
+        };
+
         private static IntPtr FindTopExternalWindow(int excludePid)
         {
             IntPtr h = GetForegroundWindow();
@@ -340,6 +346,13 @@ namespace HarnessOverlayApp
                     GetWindowThreadProcessId(h, out pid);
                     if (excludePid <= 0 || pid != (uint)excludePid)
                     {
+                        string pname = "";
+                        try { using (var p = Process.GetProcessById((int)pid)) pname = p.ProcessName ?? ""; } catch { }
+                        if (IgnoredShellProcs.Contains(pname))
+                        {
+                            h = GetWindow(h, GW_HWNDNEXT);
+                            continue;
+                        }
                         cls.Clear();
                         GetClassName(h, cls, cls.Capacity);
                         string cname = cls.ToString();
@@ -511,6 +524,53 @@ namespace HarnessOverlayApp
                 SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
             }
             return true;
+        }
+
+        public static bool GlideAndDrag(int x1, int y1, int x2, int y2, CancellationToken ct, out bool mouseWins)
+        {
+            mouseWins = false;
+            try
+            {
+                IntPtr hAt = WindowFromPoint(new POINT { X = x1, Y = y1 });
+                if (hAt != IntPtr.Zero)
+                {
+                    IntPtr root = GetAncestor(hAt, GA_ROOT);
+                    if (root != IntPtr.Zero && root != GetForegroundWindow())
+                    {
+                        SetForegroundWindow(root);
+                        Thread.Sleep(45);
+                    }
+                }
+            }
+            catch { }
+
+            SetCursorPos(x1, y1);
+            Thread.Sleep(25);
+            var down = new INPUT[] { new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTDOWN } } };
+            SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
+            int steps = 10;
+            int expectedX = x1, expectedY = y1;
+            for (int i = 1; i <= steps; i++)
+            {
+                if (ct.IsCancellationRequested) break;
+                POINT now;
+                if (i > 1 && GetCursorPos(out now))
+                {
+                    if (Math.Abs(now.X - expectedX) + Math.Abs(now.Y - expectedY) > 85)
+                    {
+                        mouseWins = true;
+                        break;
+                    }
+                }
+                double t = (double)i / steps;
+                expectedX = (int)Math.Round(x1 + (x2 - x1) * t);
+                expectedY = (int)Math.Round(y1 + (y2 - y1) * t);
+                SetCursorPos(expectedX, expectedY);
+                Thread.Sleep(12);
+            }
+            var up = new INPUT[] { new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = MOUSEEVENTF_LEFTUP } } };
+            SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+            return !mouseWins && !ct.IsCancellationRequested;
         }
 
         public static bool TypeText(string text, bool pressEnter)

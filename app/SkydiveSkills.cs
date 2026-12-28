@@ -40,11 +40,11 @@ namespace HarnessOverlayApp
 
         public const string MasterPromptRules =
             "MASTER SKILL RULES:\n" +
-            "1. ALWAYS prefer keyboard shortcuts when faster and unambiguous (e.g. Fusion 360: C=Circle, L=Line, R=Rectangle, E=Extrude, F=Fillet, H=Hole, D=Dimension, M=Move, I=Inspect, Ctrl+S=Save; Browser: Ctrl+T=New Tab, Ctrl+L=Address Bar, Ctrl+W=Close Tab, F5=Refresh; Windows: Ctrl+C/V/Z/Y/F/A).\n" +
-            "2. When clicking a visible button that has a yellow numbered badge [N], ALWAYS pass `mark: N` for 100% pixel accuracy.\n" +
-            "3. When clicking canvas/CAD/custom UI without a yellow badge, pass exact visual normalized `x, y` (0..1000).\n" +
-            "4. Never click the Skydive HUD capsule at the bottom of the screen.\n" +
-            "5. If the previous step already opened a menu or dialog, proceed to the NEXT item immediately; call `done` as soon as the goal is visible on screen.\n";
+            "1. ALWAYS think briefly in `reason`: what is on screen RIGHT NOW, what is already done, and what single next micro-action advances the goal.\n" +
+            "2. ALWAYS prefer keyboard shortcuts when faster and unambiguous (Fusion 360: C=Circle, L=Line, R=Rectangle, E=Extrude, F=Fillet, H=Hole, D=Dimension, M=Move, Ctrl+S=Save; Browser: Ctrl+T/L/W, F5; Windows: Ctrl+C/V/Z/Y/F/A).\n" +
+            "3. Fusion 360 CAD workflow: Create Sketch is the FIRST leftmost icon under SOLID (~x=98, y=88), Extrude is the SECOND icon (~x=127, y=88). Inside a Sketch, FIRST draw geometry (C/R/L + clicks + dimensions), NEVER click Finish Sketch on an empty sketch! To cut a hole in a solid, extrude a sketch profile through the body with Operation=Cut.\n" +
+            "4. When clicking a visible button that has a yellow numbered badge [N], ALWAYS pass `mark: N`.\n" +
+            "5. Never click the Skydive HUD capsule at the bottom of the screen. Call `done` ONLY when the requested result is visibly complete on screen.\n";
 
         public SkydiveSkills(string projectRoot)
         {
