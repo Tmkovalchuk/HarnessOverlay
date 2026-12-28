@@ -754,8 +754,17 @@ namespace HarnessOverlayApp
                     if (name == "done")
                     {
                         string summary = GetStr(args, "summary");
+                        // Reject empty/accidental done calls with no summary when goal isn't confirmed
+                        if (String.IsNullOrWhiteSpace(summary) && step < maxSteps && recordedSteps.Count < 3)
+                        {
+                            Log("STEP " + step + " REJECTED empty done -> forcing recovery thinking");
+                            history.Add("Step " + step + ": REJECTED empty done — the task is NOT finished yet! Inspect the screen carefully and execute the next real step.");
+                            useDeepThinkingNext = true;
+                            continue;
+                        }
                         if (String.IsNullOrEmpty(summary)) summary = "Готово";
-                        if (actMode && recordedSteps.Count > 0 && verifiedChanges > 0)
+                        bool hasDistinctSteps = recordedSteps.Count >= 1 && !AllSameClick(recordedSteps);
+                        if (actMode && hasDistinctSteps && verifiedChanges > 0 && !String.IsNullOrWhiteSpace(GetStr(args, "summary")))
                         {
                             skills.RecordSuccess(task, primaryProcess, recordedSteps);
                             Log("SKILL LEARNED proc=" + primaryProcess + " steps=" + recordedSteps.Count + " verified=" + verifiedChanges + " totalLearned=" + skills.LearnedCount);
@@ -1273,6 +1282,19 @@ namespace HarnessOverlayApp
                     }
                 }
             };
+        }
+
+        private static bool AllSameClick(List<SkillStep> steps)
+        {
+            if (steps == null || steps.Count < 2) return false;
+            var first = steps[0];
+            if (first.Tool != "click") return false;
+            for (int i = 1; i < steps.Count; i++)
+            {
+                if (steps[i].Tool != "click" || Math.Abs(steps[i].NormX - first.NormX) > 25 || Math.Abs(steps[i].NormY - first.NormY) > 25)
+                    return false;
+            }
+            return true;
         }
 
         private static string GetStr(Dictionary<string, object> d, string k)
