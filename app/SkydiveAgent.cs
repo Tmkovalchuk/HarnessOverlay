@@ -104,7 +104,7 @@ namespace HarnessOverlayApp
             SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "cursor" }, { "visible", false } }, null);
         }
 
-        public void StartTask(string task, bool actMode)
+        public void StartTask(string task, SkydiveRunMode mode)
         {
             if (String.IsNullOrWhiteSpace(task)) return;
             CancellationTokenSource cts;
@@ -118,7 +118,237 @@ namespace HarnessOverlayApp
                 cts = new CancellationTokenSource();
                 activeCts = cts;
             }
-            Task.Run(async delegate { await RunLoopAsync(task.Trim(), actMode, cts.Token); });
+            if (mode == SkydiveRunMode.Watch)
+                Task.Run(async delegate { await RunWatchLoopAsync(task.Trim(), cts.Token); });
+            else
+                Task.Run(async delegate { await RunLoopAsync(task.Trim(), mode == SkydiveRunMode.Act, cts.Token); });
+        }
+
+        /// <summary>Launches or focuses DeepSeek Harness desktop app for fast computer-use collaboration.</summary>
+        public bool LaunchDeepSeekHarness()
+        {
+            if (SkydiveNative.SwitchToAppWindow("deepseek harness", selfPid))
+            {
+                Log("HARNESS focused existing desktop window");
+                return true;
+            }
+            try
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string exe = Path.Combine(localApp, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe");
+                if (File.Exists(exe))
+                {
+                    Process.Start(new ProcessStartInfo { FileName = exe, UseShellExecute = true });
+                    Log("HARNESS launched " + exe);
+                    return true;
+                }
+            }
+            catch (Exception ex) { Log("HARNESS launch error: " + ex.Message); }
+            return false;
+        }
+
+        private async Task RunWatchLoopAsync(string goal, CancellationToken ct)
+        {
+            Log("WATCH start goal=\"" + goal.Replace("\"", "'") + "\"");
+            string apiKey = ResolveApiKey();
+            if (String.IsNullOrEmpty(apiKey))
+            {
+                Emit(SkydiveVisualState.Error, "Не задан DEEPSEEK_API_KEY");
+                return;
+            }
+
+            var watchHistory = new List<string>();
+            int checkNum = 0;
+            try
+            {
+                SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", true }, { "mode", "listening" } }, bridge);
+                var screenRect = System.Windows.Forms.SystemInformation.VirtualScreen;
+                byte[] lastFp = null;
+
+                while (!ct.IsCancellationRequested && checkNum < 40)
+                {
+                    checkNum++;
+                    Emit(SkydiveVisualState.Thinking, checkNum == 1 ? "Проверяю экран…" : ("Проверяю ваш шаг " + (checkNum - 1) + "…"));
+
+                    if (checkNum > 1)
+                    {
+                        SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
+                        await Task.Delay(30, ct);
+                    }
+
+                    ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
+                    var sw = Stopwatch.StartNew();
+                    ToolCallResult call = await CallDeepSeekWatchAsync(apiKey, goal, snap, watchHistory, checkNum, ct);
+                    long apiMs = sw.ElapsedMilliseconds;
+                    if (ct.IsCancellationRequested) break;
+
+                    if (call == null || !String.IsNullOrEmpty(call.Error))
+                    {
+                        Log("WATCH check " + checkNum + " error=" + (call != null ? call.Error : "null"));
+                        Emit(SkydiveVisualState.Error, call != null && !String.IsNullOrEmpty(call.Error) ? call.Error : "Ошибка проверки");
+                        break;
+                    }
+
+                    var args = call.Args ?? new Dictionary<string, object>();
+                    string status = GetStr(args, "status").ToLowerInvariant();
+                    string feedback = GetStr(args, "feedback");
+                    string nextLabel = GetStr(args, "next_label");
+                    Log("WATCH check=" + checkNum + " API=" + apiMs + "ms status=" + status + " args=" + (call.RawArgs ?? "{}"));
+
+                    int tx, ty, rx, ry, rw, rh; string resolvedLabel;
+                    bool hasTarget = ResolveTarget(snap, args, out tx, out ty, out rx, out ry, out rw, out rh, out resolvedLabel);
+                    SaveDebugShot(snap, tx, ty, hasTarget);
+
+                    if (status == "done")
+                    {
+                        string doneMsg = String.IsNullOrEmpty(feedback) ? "✓ Задача выполнена!" : ("✓ " + feedback);
+                        ShowPlainCard(doneMsg);
+                        Emit(SkydiveVisualState.Idle, "✓ Проверено · готово (" + apiMs + " мс)");
+                        Log("WATCH done: " + feedback);
+                        break;
+                    }
+
+                    string prefix = (status == "mistake") ? "⚠ " : "✓ ";
+                    string cardText = prefix + (String.IsNullOrEmpty(feedback) ? "Продолжайте" : feedback);
+                    if (!String.IsNullOrEmpty(nextLabel)) cardText += "\n→ " + nextLabel;
+
+                    if (hasTarget)
+                        ShowPencilTarget(cardText, rx, ry, rw, rh, tx, ty, status == "mistake" ? "Ошибка" : "Сюда", status == "mistake" ? "act" : "guide");
+                    else
+                        ShowPlainCard(cardText);
+
+                    watchHistory.Add("Check " + checkNum + " (" + status + "): " + feedback + (String.IsNullOrEmpty(nextLabel) ? "" : " | Next: " + nextLabel));
+                    Emit(SkydiveVisualState.Listening, (status == "mistake" ? "⚠ Поправьте · " : "✓ Верно · жду ваш шаг (") + apiMs + " мс)");
+
+                    // Capture baseline AFTER our overlay is drawn, then silently watch for the user's next real action (diff >= 0.75%)
+                    await Task.Delay(250, ct);
+                    lastFp = SkydiveNative.CaptureTinyFingerprint(screenRect);
+                    while (!ct.IsCancellationRequested)
+                    {
+                        await Task.Delay(240, ct);
+                        byte[] nowFp = SkydiveNative.CaptureTinyFingerprint(screenRect);
+                        double diff = SkydiveNative.ComputeDiffPercent(lastFp, nowFp);
+                        if (diff >= 0.75)
+                        {
+                            Log(String.Format("WATCH user action detected diff={0:0.00}%", diff));
+                            await Task.Delay(320, ct); // let UI settle after user click/typing
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                Log("WATCH cancelled");
+                Emit(SkydiveVisualState.Idle, "Проверка остановлена");
+            }
+            catch (Exception ex)
+            {
+                Log("WATCH EXCEPTION " + ex.Message);
+                Emit(SkydiveVisualState.Error, "Ошибка проверки: " + ex.Message);
+            }
+            finally
+            {
+                SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", false }, { "mode", "idle" } }, null);
+            }
+        }
+
+        private async Task<ToolCallResult> CallDeepSeekWatchAsync(string apiKey, string goal, ScreenSnapshot snap, List<string> history, int checkNum, CancellationToken ct)
+        {
+            var sbMarks = new StringBuilder();
+            if (snap.Marks != null && snap.Marks.Count > 0)
+            {
+                sbMarks.Append("Yellow numbered UI marks: ");
+                for (int i = 0; i < snap.Marks.Count; i++)
+                {
+                    var m = snap.Marks[i];
+                    if (i > 0) sbMarks.Append(", ");
+                    sbMarks.Append("[").Append(m.Id).Append("] ").Append(m.Name);
+                }
+                sbMarks.Append(".");
+            }
+
+            string sysPrompt =
+                "You are DeepSeek Harness Fast Computer-Use Coach watching the USER work in real time. " +
+                "The screenshot has a cyan 0..1000 coordinate grid (major 100..900, minor 50) + optional yellow numbered UI marks [1]..[N]. " +
+                "Evaluate the user's latest progress toward the goal and call `verify_step`: " +
+                "- status='ok' if they are on track (circle the NEXT button/area they should click using `mark` or exact `x,y` 0..1000), " +
+                "- status='mistake' if they clicked the wrong thing (explain briefly in Russian and circle the right button or Undo), " +
+                "- status='done' if the goal is visibly complete on screen. Keep Russian feedback super concise (1 sentence).";
+
+            var userText = new StringBuilder();
+            userText.Append("User's Goal: ").Append(goal).Append("\n");
+            if (!String.IsNullOrEmpty(snap.WindowTitle))
+                userText.Append("Active window: ").Append(snap.WindowTitle).Append(" (").Append(snap.ProcessName).Append(")\n");
+            if (sbMarks.Length > 0) userText.Append(sbMarks.ToString()).Append("\n");
+            if (history.Count > 0)
+            {
+                userText.Append("Previous checks:\n");
+                foreach (string h in history) userText.Append("- ").Append(h).Append("\n");
+            }
+            userText.Append("Check #").Append(checkNum).Append(": verify the user's current screen state and point to the next action.");
+
+            var tool = ToolDef("verify_step", "Verify the user's action and point to the next step on screen.",
+                new Dictionary<string, object>
+                {
+                    { "status", Prop("string", "ok, mistake, or done") },
+                    { "feedback", Prop("string", "Short 1-sentence Russian feedback on what the user did") },
+                    { "next_label", Prop("string", "Short Russian instruction for the next click/key (empty if done)") },
+                    { "mark", Prop("integer", "Yellow mark number to circle if available") },
+                    { "x", Prop("integer", "Normalized X (0-1000) to circle") },
+                    { "y", Prop("integer", "Normalized Y (0-1000) to circle") }
+                }, new[] { "status", "feedback" });
+
+            var payload = new Dictionary<string, object>
+            {
+                { "model", ModelId },
+                { "thinking", new Dictionary<string, object> { { "type", "disabled" } } },
+                { "tool_choice", "required" },
+                { "max_tokens", 240 },
+                { "temperature", 0.1 },
+                { "messages", new object[]
+                    {
+                        new Dictionary<string, object> { { "role", "system" }, { "content", sysPrompt } },
+                        new Dictionary<string, object>
+                        {
+                            { "role", "user" },
+                            { "content", new object[]
+                                {
+                                    new Dictionary<string, object> { { "type", "text" }, { "text", userText.ToString() } },
+                                    new Dictionary<string, object> { { "type", "image_url" }, { "image_url", new Dictionary<string, object> { { "url", "data:image/jpeg;base64," + snap.JpegBase64 } } } }
+                                }
+                            }
+                        }
+                    }
+                },
+                { "tools", new object[] { tool } }
+            };
+
+            var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+            string jsonBody = ser.Serialize(payload);
+            using (var req = new HttpRequestMessage(HttpMethod.Post, Endpoint))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+                using (var resp = await http.SendAsync(req, ct))
+                {
+                    string raw = await resp.Content.ReadAsStringAsync();
+                    if (!resp.IsSuccessStatusCode) return new ToolCallResult { Error = "DeepSeek HTTP " + (int)resp.StatusCode };
+                    var root = ser.Deserialize<Dictionary<string, object>>(raw);
+                    var choices = root != null && root.ContainsKey("choices") ? root["choices"] as System.Collections.ArrayList : null;
+                    if (choices == null || choices.Count == 0) return new ToolCallResult { Error = "Пустой ответ API" };
+                    var first = choices[0] as Dictionary<string, object>;
+                    var msg = first != null && first.ContainsKey("message") ? first["message"] as Dictionary<string, object> : null;
+                    var calls = msg != null && msg.ContainsKey("tool_calls") ? msg["tool_calls"] as System.Collections.ArrayList : null;
+                    if (calls == null || calls.Count == 0) return new ToolCallResult { Error = "Нет вызова verify_step" };
+                    var tc = calls[0] as Dictionary<string, object>;
+                    var fn = tc != null && tc.ContainsKey("function") ? tc["function"] as Dictionary<string, object> : null;
+                    string fnArgsRaw = fn != null && fn.ContainsKey("arguments") ? Convert.ToString(fn["arguments"]) : "{}";
+                    Dictionary<string, object> parsedArgs = null;
+                    try { parsedArgs = ser.Deserialize<Dictionary<string, object>>(fnArgsRaw); } catch { parsedArgs = new Dictionary<string, object>(); }
+                    return new ToolCallResult { Name = "verify_step", Args = parsedArgs ?? new Dictionary<string, object>(), RawArgs = fnArgsRaw };
+                }
+            }
         }
 
         private void Log(string line)

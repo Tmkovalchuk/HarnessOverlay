@@ -53,7 +53,7 @@ namespace HarnessOverlayApp
         private bool voiceReady;
         private bool voiceListening;
         private bool voiceErrorPending;
-        private bool skydiveActMode;
+        private SkydiveRunMode skydiveMode = SkydiveRunMode.Guide;
         private bool picking;
         private bool suppressArrowPrompt;
         private bool mutating;
@@ -488,16 +488,26 @@ namespace HarnessOverlayApp
         {
             skydivePill = new SkydivePill();
             skydivePill.MicToggled += delegate { ToggleVoice(); };
-            skydivePill.ModeChanged += delegate(bool isAct)
+            skydivePill.ModeChanged += delegate(SkydiveRunMode mode)
             {
-                skydiveActMode = isAct;
+                skydiveMode = mode;
+                bool isAct = (mode == SkydiveRunMode.Act);
                 if (voice != null && voice.Running)
                 {
                     voice.SendPayload(new Dictionary<string, object> { { "command", "set_mode" }, { "mode", isAct ? "act" : "guide" } });
                 }
-                SetVoiceStatus(isAct ? "Режим «Сделай» · автоклик и ввод (мышь главнее)" : "Режим «Покажи» · только подсветка и курсор", isAct ? Palette.Green : Palette.CyanSoft);
-                if (skydivePill != null && !skydivePill.IsDisposed)
-                    skydivePill.SetVoiceState(isAct ? SkydiveVisualState.Acting : (voiceListening ? SkydiveVisualState.Listening : SkydiveVisualState.Idle), isAct ? "Режим «Сделай» · сам нажимаю" : "Режим «Покажи» · только обводка", voiceReady, voiceListening);
+                if (mode == SkydiveRunMode.Watch)
+                {
+                    SetVoiceStatus("Режим «Проверяй» · DeepSeek Harness проверяет ваши действия", Palette.CyanBright);
+                    if (skydivePill != null && !skydivePill.IsDisposed)
+                        skydivePill.SetVoiceState(SkydiveVisualState.Thinking, "Проверяй · введите цель, я проверю каждый шаг", voiceReady, voiceListening);
+                }
+                else
+                {
+                    SetVoiceStatus(isAct ? "Режим «Сделай» · быстрый Computer-Use (сам нажимает)" : "Режим «Покажи» · только карандашная обводка", isAct ? Palette.Green : Palette.CyanSoft);
+                    if (skydivePill != null && !skydivePill.IsDisposed)
+                        skydivePill.SetVoiceState(isAct ? SkydiveVisualState.Acting : (voiceListening ? SkydiveVisualState.Listening : SkydiveVisualState.Idle), isAct ? "Сделай · быстрый Computer-Use" : "Покажи · только обводка", voiceReady, voiceListening);
+                }
             };
             skydivePill.StopRequested += delegate { TriggerKillSwitch(); };
             skydivePill.StudioRequested += delegate { TogglePanel(); };
@@ -505,7 +515,7 @@ namespace HarnessOverlayApp
             {
                 if (skydiveAgent != null && skydiveAgent.HasApiKey)
                 {
-                    skydiveAgent.StartTask(text, skydiveActMode);
+                    skydiveAgent.StartTask(text, skydiveMode);
                 }
                 else if (voice != null && voice.Running)
                 {
@@ -606,7 +616,7 @@ namespace HarnessOverlayApp
                 voiceButton.Text = "Включить голос"; StyleVoiceButton(true, false, false);
                 SetVoiceStatus("Готова слушать · Whisper · русский язык · локально", Palette.CyanSoft);
                 if (voice != null && voice.Running)
-                    voice.SendPayload(new Dictionary<string, object> { { "command", "set_mode" }, { "mode", skydiveActMode ? "act" : "guide" } });
+                    voice.SendPayload(new Dictionary<string, object> { { "command", "set_mode" }, { "mode", skydiveMode == SkydiveRunMode.Act ? "act" : "guide" } });
                 if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Idle, "Skydive готов", true, false);
             }
             else if (kind == "listening")
@@ -739,6 +749,7 @@ namespace HarnessOverlayApp
             trayMenu.ShowImageMargin = false;
             trayMenu.Items.Add("Открыть панель").Click += delegate { ShowPanel(); };
             trayMenu.Items.Add("Показать / скрыть Skydive HUD").Click += delegate { ToggleSkydivePill(); };
+            trayMenu.Items.Add("Запустить DeepSeek Harness (Computer-Use)").Click += delegate { if (skydiveAgent != null) skydiveAgent.LaunchDeepSeekHarness(); };
             trayMenu.Items.Add("Скрыть все подсказки").Click += async delegate { await ClearOverlayAsync(); };
             trayMenu.Items.Add("Стоп (Kill Switch)").Click += delegate { TriggerKillSwitch(); };
             trayMenu.Items.Add("Открыть лог (skydive.log)").Click += delegate

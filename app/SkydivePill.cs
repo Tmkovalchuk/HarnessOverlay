@@ -7,6 +7,7 @@ using System.Windows.Forms;
 namespace HarnessOverlayApp
 {
     public enum SkydiveVisualState { Idle, Loading, Listening, Hearing, Thinking, Acting, Error }
+    public enum SkydiveRunMode { Guide = 0, Act = 1, Watch = 2 }
 
     /// <summary>Ultra-clean Skydive glass HUD capsule: Aurora Orb, quick command input with placeholder, Mode pill, Stop pill, Studio button. Zero square control artifacts.</summary>
     public sealed class SkydivePill : Form
@@ -21,7 +22,7 @@ namespace HarnessOverlayApp
         private float energy;
         private float smoothEnergy;
         private float phase;
-        private bool actMode;
+        private SkydiveRunMode runMode = SkydiveRunMode.Guide;
         private bool micReady;
         private bool micListening;
         private bool dragging;
@@ -42,7 +43,7 @@ namespace HarnessOverlayApp
         private int lastTipTarget = -1;
 
         public event Action MicToggled;
-        public event Action<bool> ModeChanged;
+        public event Action<SkydiveRunMode> ModeChanged;
         public event Action StopRequested;
         public event Action StudioRequested;
         public event Action<string> PromptSubmitted;
@@ -172,9 +173,9 @@ namespace HarnessOverlayApp
             }
         }
 
-        public void SetMode(bool isAct)
+        public void SetMode(SkydiveRunMode mode)
         {
-            actMode = isAct;
+            runMode = mode;
             Invalidate();
         }
 
@@ -221,7 +222,12 @@ namespace HarnessOverlayApp
             {
                 lastTipTarget = hit;
                 if (hit == 0) tips.SetToolTip(this, micListening ? "Слушаю (клик или Ctrl+Alt+V — выключить микрофон)" : "Клик или Ctrl+Alt+V — включить микрофон");
-                else if (hit == 1) tips.SetToolTip(this, actMode ? "Режим «Сделай»: автоклик и ввод (мышь главнее). Клик — переключить на «Покажи»." : "Режим «Покажи»: только подсветка и курсор. Клик — переключить на «Сделай».");
+                else if (hit == 1)
+                {
+                    if (runMode == SkydiveRunMode.Guide) tips.SetToolTip(this, "Режим «Покажи»: карандашная обводка. Клик → «Сделай».");
+                    else if (runMode == SkydiveRunMode.Act) tips.SetToolTip(this, "Режим «Сделай»: быстрый Computer-Use (сам нажимает). Клик → «Проверяй».");
+                    else tips.SetToolTip(this, "Режим «Проверяй»: следит за вашими действиями и проверяет каждый шаг. Клик → «Покажи».");
+                }
                 else if (hit == 2) tips.SetToolTip(this, "Мгновенная остановка и очистка экрана (или двойной Esc)");
                 else if (hit == 3) tips.SetToolTip(this, "Открыть полную панель настроек (Ctrl+Alt+H)");
                 else tips.SetToolTip(this, "Перетащите капсулу в любое место экрана");
@@ -258,9 +264,9 @@ namespace HarnessOverlayApp
                 }
                 else if (pressed == 1)
                 {
-                    actMode = !actMode;
+                    runMode = (SkydiveRunMode)(((int)runMode + 1) % 3);
                     Invalidate();
-                    if (ModeChanged != null) ModeChanged(actMode);
+                    if (ModeChanged != null) ModeChanged(runMode);
                 }
                 else if (pressed == 2)
                 {
@@ -410,13 +416,35 @@ namespace HarnessOverlayApp
         {
             bool hover = hoverTarget == 1;
             bool press = pressTarget == 1;
-            Color top = actMode
-                ? (press ? Color.FromArgb(11, 56, 48) : (hover ? Color.FromArgb(20, 88, 74) : Color.FromArgb(15, 70, 59)))
-                : (press ? Color.FromArgb(14, 44, 64) : (hover ? Color.FromArgb(24, 72, 100) : Color.FromArgb(17, 56, 80)));
-            Color bot = actMode ? Color.FromArgb(10, 48, 41) : Color.FromArgb(12, 39, 58);
-            Color border = actMode ? Color.FromArgb(52, 211, 153) : Color.FromArgb(56, 189, 248);
-            Color dot = actMode ? Color.FromArgb(110, 231, 183) : Color.FromArgb(125, 211, 252);
-            Color fg = actMode ? Color.FromArgb(220, 252, 231) : Color.FromArgb(224, 247, 255);
+            Color top, bot, border, dot, fg;
+            string caption;
+            if (runMode == SkydiveRunMode.Act)
+            {
+                top = press ? Color.FromArgb(11, 56, 48) : (hover ? Color.FromArgb(20, 88, 74) : Color.FromArgb(15, 70, 59));
+                bot = Color.FromArgb(10, 48, 41);
+                border = Color.FromArgb(52, 211, 153);
+                dot = Color.FromArgb(110, 231, 183);
+                fg = Color.FromArgb(220, 252, 231);
+                caption = "Сделай";
+            }
+            else if (runMode == SkydiveRunMode.Watch)
+            {
+                top = press ? Color.FromArgb(46, 26, 84) : (hover ? Color.FromArgb(74, 42, 128) : Color.FromArgb(58, 33, 102));
+                bot = Color.FromArgb(36, 20, 68);
+                border = Color.FromArgb(167, 139, 250);
+                dot = Color.FromArgb(196, 181, 253);
+                fg = Color.FromArgb(237, 233, 254);
+                caption = "Проверяй";
+            }
+            else
+            {
+                top = press ? Color.FromArgb(14, 44, 64) : (hover ? Color.FromArgb(24, 72, 100) : Color.FromArgb(17, 56, 80));
+                bot = Color.FromArgb(12, 39, 58);
+                border = Color.FromArgb(56, 189, 248);
+                dot = Color.FromArgb(125, 211, 252);
+                fg = Color.FromArgb(224, 247, 255);
+                caption = "Покажи";
+            }
 
             using (var path = Draw.Round(modeRect, modeRect.Height / 2f))
             using (var bg = new LinearGradientBrush(modeRect, top, bot, 90f))
@@ -428,19 +456,19 @@ namespace HarnessOverlayApp
 
             // Luminous indicator dot
             float dotR = 3.6f * s;
-            float dotX = modeRect.X + 15 * s;
+            float dotX = modeRect.X + 13 * s;
             float dotY = modeRect.Y + modeRect.Height / 2f;
             using (var glow = new SolidBrush(Draw.Alpha(dot, 70)))
                 g.FillEllipse(glow, dotX - dotR * 1.9f, dotY - dotR * 1.9f, dotR * 3.8f, dotR * 3.8f);
             using (var db = new SolidBrush(dot))
                 g.FillEllipse(db, dotX - dotR, dotY - dotR, dotR * 2f, dotR * 2f);
 
-            using (var font = new Font("Segoe UI Semibold", 9.0F, FontStyle.Regular, GraphicsUnit.Point))
+            using (var font = new Font("Segoe UI Semibold", runMode == SkydiveRunMode.Watch ? 8.3F : 9.0F, FontStyle.Regular, GraphicsUnit.Point))
             using (var tb = new SolidBrush(fg))
             using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
             {
-                var tr = new RectangleF(modeRect.X + 16 * s, modeRect.Y, modeRect.Width - 20 * s, modeRect.Height);
-                g.DrawString(actMode ? "Сделай" : "Покажи", font, tb, tr, sf);
+                var tr = new RectangleF(modeRect.X + 15 * s, modeRect.Y, modeRect.Width - 18 * s, modeRect.Height);
+                g.DrawString(caption, font, tb, tr, sf);
             }
         }
 
