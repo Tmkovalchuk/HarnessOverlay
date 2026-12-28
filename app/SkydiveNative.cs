@@ -351,34 +351,52 @@ namespace HarnessOverlayApp
             }
         }
 
+        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
         [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
-        /// <summary>Instant <15ms window switch to any running app by process/title keyword.</summary>
+        /// <summary>Instant <15ms window switch via EnumWindows (finds UWP, multi-window Chrome/Fusion/VSCode/Terminal/Win32 reliably).</summary>
         public static bool SwitchToAppWindow(string keyword, int excludePid)
         {
             if (String.IsNullOrWhiteSpace(keyword)) return false;
             string kw = keyword.Trim().ToLowerInvariant();
+            IntPtr found = IntPtr.Zero;
+            var titleBuf = new StringBuilder(256);
             try
             {
-                foreach (var p in Process.GetProcesses())
+                EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
                 {
-                    try
+                    if (!IsWindowVisible(hWnd)) return true;
+                    uint pid = 0;
+                    GetWindowThreadProcessId(hWnd, out pid);
+                    if (pid == 0 || (excludePid > 0 && pid == (uint)excludePid)) return true;
+                    titleBuf.Clear();
+                    GetWindowText(hWnd, titleBuf, titleBuf.Capacity);
+                    string title = titleBuf.ToString().ToLowerInvariant();
+                    if (title.Length > 0 && title.Contains(kw))
                     {
-                        if (p.Id == excludePid || p.MainWindowHandle == IntPtr.Zero) continue;
-                        string pn = (p.ProcessName ?? "").ToLowerInvariant();
-                        string title = (p.MainWindowTitle ?? "").ToLowerInvariant();
-                        if (pn.Contains(kw) || title.Contains(kw))
-                        {
-                            if (IsIconic(p.MainWindowHandle)) ShowWindowAsync(p.MainWindowHandle, 9);
-                            ForceFocusWindow(p.MainWindowHandle);
-                            return true;
-                        }
+                        found = hWnd;
+                        return false;
                     }
-                    catch { }
-                    finally { try { p.Dispose(); } catch { } }
-                }
+                    string pn = "";
+                    try { using (var p = Process.GetProcessById((int)pid)) pn = (p.ProcessName ?? "").ToLowerInvariant(); } catch { }
+                    if (pn.Length > 0 && pn.Contains(kw) && title.Length > 0)
+                    {
+                        found = hWnd;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
             }
             catch { }
+
+            if (found != IntPtr.Zero)
+            {
+                if (IsIconic(found)) ShowWindowAsync(found, 9);
+                ForceFocusWindow(found);
+                return true;
+            }
             return false;
         }
 

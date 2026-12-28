@@ -182,19 +182,35 @@ namespace HarnessOverlayApp
                 Emit(SkydiveVisualState.Idle, "Очищено · " + sw.ElapsedMilliseconds + " мс");
                 return true;
             }
-            if (actMode && (low.StartsWith("переключись на ") || low.StartsWith("переключи на ") || low.StartsWith("открой окно ")))
+            // Instant universal cross-app switcher + compound "switch & act" (<15ms, 0 API calls!)
+            string appKw, launchExe, followUp;
+            if (actMode && SkydiveSkills.TryParseSwitchCommand(task, out appKw, out launchExe, out followUp))
             {
-                string appKw = low.Substring(low.LastIndexOf(' ') + 1).Trim('.', '!', '?');
-                if (appKw == "хром" || appKw == "браузер") appKw = "chrome";
-                else if (appKw == "эдж") appKw = "msedge";
-                else if (appKw == "фьюжн" || appKw == "фьюжен") appKw = "fusion";
-                else if (appKw == "блокнот") appKw = "notepad";
-                else if (appKw == "проводник") appKw = "explorer";
-                else if (appKw == "телеграм" || appKw == "телегу") appKw = "telegram";
-                else if (appKw == "эксель") appKw = "excel";
-                else if (appKw == "ворд") appKw = "winword";
-                if (SkydiveNative.SwitchToAppWindow(appKw, selfPid))
+                bool switched = SkydiveNative.SwitchToAppWindow(appKw, selfPid);
+                if (!switched && !String.IsNullOrEmpty(launchExe))
                 {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo { FileName = launchExe, UseShellExecute = true });
+                        switched = true;
+                        Thread.Sleep(220);
+                    }
+                    catch { }
+                }
+                if (switched)
+                {
+                    Log("SWITCH instant app=" + appKw + " ms=" + sw.ElapsedMilliseconds + (String.IsNullOrEmpty(followUp) ? "" : " followUp=\"" + followUp + "\""));
+                    if (!String.IsNullOrEmpty(followUp))
+                    {
+                        // Immediately chain the follow-up action in the newly focused app!
+                        if (TryReplaySkill(followUp, actMode, ct) || TryFastLocalPath(followUp, actMode, ct))
+                        {
+                            Emit(SkydiveVisualState.Idle, appKw + " → " + followUp + " · " + sw.ElapsedMilliseconds + " мс");
+                            return true;
+                        }
+                        // If followUp needs Vision, let RunLoopAsync handle the follow-up on the newly focused app!
+                        return false;
+                    }
                     Emit(SkydiveVisualState.Idle, "Переключила на " + appKw + " · " + sw.ElapsedMilliseconds + " мс");
                     return true;
                 }

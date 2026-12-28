@@ -212,5 +212,128 @@ namespace HarnessOverlayApp
         }
 
         public int LearnedCount { get { lock (gate) { return learned.Count; } } }
+
+        /// <summary>Universal natural-language cross-app switch parser (handles Russian declensions, slang, English, and compound "switch + action" tasks).</summary>
+        public static bool TryParseSwitchCommand(string task, out string appProcessKeyword, out string launchExe, out string followUpAction)
+        {
+            appProcessKeyword = null;
+            launchExe = null;
+            followUpAction = null;
+            string norm = Normalize(task);
+            if (String.IsNullOrEmpty(norm)) return false;
+
+            // Split compound tasks like "перейди в хром и обнови страницу" or "вернись во фьюжн, сохрани"
+            string head = norm;
+            string[] splitters = { " и затем ", " а потом ", " потом ", " затем ", " и " };
+            foreach (string sp in splitters)
+            {
+                int idx = norm.IndexOf(sp, StringComparison.Ordinal);
+                if (idx > 4)
+                {
+                    head = norm.Substring(0, idx).Trim();
+                    followUpAction = norm.Substring(idx + sp.Length).Trim();
+                    break;
+                }
+            }
+
+            // Recognize diverse Russian & English switch verbs (handles any combination of "обратно / в / во / на / окно / программу")
+            string[] verbs = {
+                "переключись", "переключи", "перейди", "вернись", "верни", "зайди",
+                "прыгни", "метнись", "заскочи", "открой", "покажи", "разверни",
+                "активируй", "выведи", "фокус",
+                "switch", "go", "focus", "jump", "open", "activate"
+            };
+            string[] tokens = head.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length < 2) return false;
+            bool matchedVerb = false;
+            foreach (string v in verbs)
+                if (tokens[0] == v) { matchedVerb = true; break; }
+            if (!matchedVerb) return false;
+
+            var skipWords = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "обратно", "back", "to", "on", "in", "into", "на", "в", "во", "экран",
+                "окно", "программу", "приложение", "пожалуйста", "срочно", "быстро", "моментально", "сразу", "сейчас"
+            };
+            var restParts = new List<string>();
+            for (int i = 1; i < tokens.Length; i++)
+            {
+                if (!skipWords.Contains(tokens[i])) restParts.Add(tokens[i]);
+            }
+            if (restParts.Count == 0) return false;
+            string rest = String.Join(" ", restParts.ToArray());
+
+            return MapAppAlias(rest, out appProcessKeyword, out launchExe);
+        }
+
+        private static readonly string[][] AppAliases = new[]
+        {
+            // { processKeyword, launchExe, ...aliases (stem-matched) }
+            new[] { "chrome", "chrome.exe", "хром", "хрома", "хроме", "хрому", "гугл хром", "google chrome", "chrome", "браузер", "браузера", "браузере", "браузеру", "browser" },
+            new[] { "msedge", "msedge.exe", "эдж", "эджа", "эдже", "edge", "microsoft edge", "майкрософт эдж" },
+            new[] { "firefox", "firefox.exe", "файрфокс", "фаерфокс", "лису", "мозилу", "firefox" },
+            new[] { "browser", "browser.exe", "яндекс браузер", "яндекс", "yandex" },
+            new[] { "fusion", "", "фьюжн", "фьюжна", "фьюжне", "фьюжну", "фьюжен", "фьюжена", "фьюжене", "фьюж", "fusion", "fusion 360", "fusion360", "autodesk fusion", "кад", "cad" },
+            new[] { "blender", "blender.exe", "блендер", "блендера", "блендере", "blender" },
+            new[] { "code", "code.exe", "вскод", "вс код", "vscode", "vs code", "visual studio code", "код", "редактор кода" },
+            new[] { "devenv", "devenv.exe", "visual studio", "вижуал студио", "студию" },
+            new[] { "notepad", "notepad.exe", "блокнот", "блокнота", "блокноте", "блокноту", "notepad", "заметки" },
+            new[] { "explorer", "explorer.exe", "проводник", "проводника", "проводнике", "проводнику", "папки", "файлы", "explorer", "file explorer" },
+            new[] { "telegram", "", "телеграм", "телеграма", "телеграме", "телеграму", "телега", "телегу", "телеге", "тг", "tg", "telegram" },
+            new[] { "discord", "", "дискорд", "дискорда", "дискорде", "дискорду", "дс", "discord" },
+            new[] { "whatsapp", "", "ватсап", "вотсап", "ватсапе", "whatsapp" },
+            new[] { "winword", "winword.exe", "ворд", "ворда", "ворде", "ворду", "word", "microsoft word", "документ ворд" },
+            new[] { "excel", "excel.exe", "эксель", "экселя", "экселе", "экселю", "ексель", "excel", "таблицы", "таблицу" },
+            new[] { "powerpnt", "powerpnt.exe", "паверпоинт", "пауэрпоинт", "презентацию", "powerpoint" },
+            new[] { "calc", "calc.exe", "калькулятор", "калькулятора", "калькуляторе", "кальк", "calc", "calculator" },
+            new[] { "mspaint", "mspaint.exe", "пейнт", "пэйнт", "паинт", "paint", "рисовалку" },
+            new[] { "windowsterminal", "wt.exe", "терминал", "терминала", "терминале", "консоль", "консоли", "командную строку", "powershell", "павершелл", "cmd", "terminal" },
+            new[] { "taskmgr", "taskmgr.exe", "диспетчер задач", "диспетчер", "task manager", "taskmgr" },
+            new[] { "systemsettings", "ms-settings:", "настройки", "настройки windows", "параметры", "параметры windows", "settings" },
+            new[] { "spotify", "", "спотифай", "спотифае", "музыку", "spotify" },
+            new[] { "steam", "", "стим", "стима", "стиме", "steam" },
+            new[] { "figma", "", "фигма", "фигму", "фигме", "figma" },
+            new[] { "photoshop", "", "фотошоп", "фотошопа", "фотошопе", "photoshop" },
+            new[] { "obsidian", "", "обсидиан", "обсидиане", "obsidian" },
+            new[] { "notion", "", "ноушен", "ноушене", "notion" },
+            new[] { "cursor", "", "курсор", "cursor" },
+            new[] { "antigravity", "", "антигравити", "antigravity" }
+        };
+
+        public static bool MapAppAlias(string phrase, out string processKeyword, out string launchExe)
+        {
+            processKeyword = null;
+            launchExe = null;
+            string p = Normalize(phrase);
+            if (String.IsNullOrEmpty(p)) return false;
+
+            // 1. Exact alias match
+            foreach (var row in AppAliases)
+            {
+                for (int i = 2; i < row.Length; i++)
+                {
+                    if (p == row[i])
+                    {
+                        processKeyword = row[0];
+                        launchExe = row[1];
+                        return true;
+                    }
+                }
+            }
+            // 2. Contained multi-word or stem match (e.g. "окно телеграма", "программу fusion 360")
+            foreach (var row in AppAliases)
+            {
+                for (int i = 2; i < row.Length; i++)
+                {
+                    if (row[i].Length >= 3 && (p.Contains(" " + row[i]) || p.StartsWith(row[i] + " ")))
+                    {
+                        processKeyword = row[0];
+                        launchExe = row[1];
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
     }
 }
