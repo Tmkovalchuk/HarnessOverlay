@@ -54,7 +54,7 @@ try {
     Write-Host "=== 4. LIVE WPF PENCIL OVERLAY + AMBIENT + CURSOR ==="
     node overlay-cli.mjs ambient --active true --mode listening | Out-Null
     node overlay-cli.mjs cursor --visible true --x 640 --y 420 --label "Sky" --ripple true | Out-Null
-    $showOut = node overlay-cli.mjs show --id e2e-pencil --text "Тест карандашной обводки" --target-rect 800,360,180,58 --width 340
+    $showOut = (node overlay-cli.mjs show --id e2e-pencil --text "Тест карандашной обводки" --target-rect 800,360,180,58 --width 340) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $showOut -notmatch '"ok":\s*true') { throw "Overlay show failed: $showOut" }
     node overlay-cli.mjs close | Out-Null
     Write-Host "OK WPF OverlayDaemon (ambient + cursor + pencil outline + curved arrow)"
