@@ -239,6 +239,25 @@ export async function show(projectRoot, input) {
   return await sendCommand(projectRoot, { action: 'show', ...params }, { timeoutMs: 18000, autostart: true });
 }
 
+export async function ambient(projectRoot, input = {}) {
+  const active = Boolean(input && input.active);
+  const mode = (input && typeof input.mode === 'string') ? input.mode : (active ? 'listening' : 'idle');
+  return await sendCommand(projectRoot, { action: 'ambient', active, mode }, { timeoutMs: 10000, autostart: active });
+}
+
+export async function cursor(projectRoot, input = {}) {
+  const visible = input && input.visible !== undefined ? Boolean(input.visible) : true;
+  const cmd = { action: 'cursor', visible };
+  if (visible) {
+    if (typeof input.x === 'number' && Number.isFinite(input.x)) cmd.x = Math.round(input.x);
+    if (typeof input.y === 'number' && Number.isFinite(input.y)) cmd.y = Math.round(input.y);
+    if (typeof input.label === 'string' && input.label.trim()) cmd.label = input.label.trim().slice(0, 28);
+    if (typeof input.mode === 'string') cmd.mode = input.mode;
+    if (input.ripple) cmd.ripple = true;
+  }
+  return await sendCommand(projectRoot, cmd, { timeoutMs: 10000, autostart: visible });
+}
+
 export async function clear(projectRoot) {
   const result = await sendCommand(projectRoot, { action: 'clear' }, { timeoutMs: 5000, autostart: false });
   return result || { ok: true, action: 'clear', count: 0, running: false };

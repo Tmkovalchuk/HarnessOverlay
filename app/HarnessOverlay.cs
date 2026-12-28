@@ -42,12 +42,18 @@ namespace HarnessOverlayApp
         private Timer statusTimer;
         private PickSurface pickSurface;
         private readonly VoiceClient voice;
+        private readonly SkydiveAgent skydiveAgent;
+        private SkydivePill skydivePill;
+        private Timer killSwitchTimer;
+        private bool escWasDown;
+        private DateTime lastEscPress = DateTime.MinValue;
         private PillButton voiceButton;
         private VoiceMeter voiceMeter;
         private Label voiceStatus;
         private bool voiceReady;
         private bool voiceListening;
         private bool voiceErrorPending;
+        private bool skydiveActMode;
         private bool picking;
         private bool suppressArrowPrompt;
         private bool mutating;
@@ -60,13 +66,17 @@ namespace HarnessOverlayApp
         private const int HotkeyToggle = 0x484F;
         private const int HotkeyClear = 0x484C;
         private const int HotkeyVoice = 0x4856;
+        private const int HotkeySkydive = 0x4853;
         private const string DefaultText = "Нажмите «Далее», чтобы перейти к следующему шагу.";
 
         public MainForm()
         {
             projectRoot = Application.StartupPath;
             bridge = new OverlayBridge(Path.Combine(projectRoot, "app"));
+            skydiveAgent = new SkydiveAgent(projectRoot, bridge);
+            skydiveAgent.StatusChanged += OnAgentStatusChanged;
             voice = new VoiceClient(projectRoot); voice.Message += OnVoiceMessage;
+            BuildSkydivePill();
             Text = "Harness Overlay";
             ClientSize = new Size(1100, 924);
             FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -473,6 +483,80 @@ namespace HarnessOverlayApp
             return 0;
         }
 
+        private void BuildSkydivePill()
+        {
+            skydivePill = new SkydivePill();
+            skydivePill.MicToggled += delegate { ToggleVoice(); };
+            skydivePill.ModeChanged += delegate(bool isAct)
+            {
+                skydiveActMode = isAct;
+                if (voice != null && voice.Running)
+                {
+                    voice.SendPayload(new Dictionary<string, object> { { "command", "set_mode" }, { "mode", isAct ? "act" : "guide" } });
+                }
+                SetVoiceStatus(isAct ? "Режим «Сделай» · автоклик и ввод (мышь главнее)" : "Режим «Покажи» · только подсветка и курсор", isAct ? Palette.Green : Palette.CyanSoft);
+                if (skydivePill != null && !skydivePill.IsDisposed)
+                    skydivePill.SetVoiceState(isAct ? SkydiveVisualState.Acting : (voiceListening ? SkydiveVisualState.Listening : SkydiveVisualState.Idle), isAct ? "Режим «Сделай» · сам нажимаю" : "Режим «Покажи» · только обводка", voiceReady, voiceListening);
+            };
+            skydivePill.StopRequested += delegate { TriggerKillSwitch(); };
+            skydivePill.StudioRequested += delegate { TogglePanel(); };
+            skydivePill.PromptSubmitted += delegate(string text)
+            {
+                if (skydiveAgent != null && skydiveAgent.HasApiKey)
+                {
+                    skydiveAgent.StartTask(text, skydiveActMode);
+                }
+                else if (voice != null && voice.Running)
+                {
+                    voice.SendPayload(new Dictionary<string, object> { { "command", "ask" }, { "text", text } });
+                }
+                else
+                {
+                    SetVoiceStatus("Задайте DEEPSEEK_API_KEY или дождитесь запуска голоса…", Palette.Gold);
+                }
+            };
+        }
+
+        private void OnAgentStatusChanged(SkydiveVisualState state, string message)
+        {
+            if (closing || IsDisposed) return;
+            try
+            {
+                Action apply = delegate
+                {
+                    if (closing || IsDisposed) return;
+                    Color c = Palette.CyanSoft;
+                    if (state == SkydiveVisualState.Error) c = Palette.Red;
+                    else if (state == SkydiveVisualState.Acting) c = Palette.Green;
+                    else if (state == SkydiveVisualState.Thinking) c = Palette.Gold;
+                    SetVoiceStatus(message, c);
+                    if (skydivePill != null && !skydivePill.IsDisposed)
+                        skydivePill.SetVoiceState(state, message, voiceReady, voiceListening);
+                };
+                if (IsHandleCreated && InvokeRequired) BeginInvoke(apply);
+                else apply();
+            }
+            catch { }
+        }
+
+        private void ToggleSkydivePill()
+        {
+            if (closing || skydivePill == null || skydivePill.IsDisposed) return;
+            if (skydivePill.Visible) skydivePill.Hide();
+            else { skydivePill.Show(); skydivePill.TopMost = true; }
+        }
+
+        private void TriggerKillSwitch()
+        {
+            if (closing) return;
+            if (skydiveAgent != null) skydiveAgent.Cancel();
+            if (voice != null && voice.Running) voice.Send("abort");
+            if (!picking && !mutating) { var ignored = ClearOverlayAsync(); }
+            SetVoiceStatus("Остановлено (Kill Switch · двойной Esc)", Palette.Red);
+            if (skydivePill != null && !skydivePill.IsDisposed)
+                skydivePill.SetVoiceState(voiceListening ? SkydiveVisualState.Listening : SkydiveVisualState.Idle, "Остановлено", voiceReady, voiceListening);
+        }
+
         private void OnVoiceMessage(Dictionary<string, object> data)
         {
             if (closing || data == null) return;
@@ -481,7 +565,20 @@ namespace HarnessOverlayApp
             {
                 if (!voiceListening) return;
                 float energy = (float)VoiceNumber(data, "value");
-                try { if (IsHandleCreated && !IsDisposed) BeginInvoke(new Action(delegate { try { if (!closing && voiceMeter != null) voiceMeter.SetInput(energy, voiceListening); } catch { } })); } catch { }
+                try
+                {
+                    if (IsHandleCreated && !IsDisposed)
+                        BeginInvoke(new Action(delegate
+                        {
+                            try
+                            {
+                                if (!closing && voiceMeter != null) voiceMeter.SetInput(energy, voiceListening);
+                                if (!closing && skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetEnergy(energy);
+                            }
+                            catch { }
+                        }));
+                }
+                catch { }
                 return;
             }
             try
@@ -500,36 +597,45 @@ namespace HarnessOverlayApp
                 voiceReady = false; voiceListening = false; voiceErrorPending = false; voiceMeter.SetInput(0f, false);
                 voiceButton.Text = "Подготовка голоса…"; StyleVoiceButton(false, false, false);
                 SetVoiceStatus("Загружаю русскую модель Whisper…", Palette.Gold);
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Loading, "Skydive · Загружаю Whisper…", false, false);
             }
             else if (kind == "ready")
             {
                 voiceReady = true; voiceListening = false; voiceErrorPending = false; voiceMeter.SetInput(0f, false);
                 voiceButton.Text = "Включить голос"; StyleVoiceButton(true, false, false);
-                SetVoiceStatus("Готова слушать · Whisper base · русский язык · локально", Palette.CyanSoft);
+                SetVoiceStatus("Готова слушать · Whisper · русский язык · локально", Palette.CyanSoft);
+                if (voice != null && voice.Running)
+                    voice.SendPayload(new Dictionary<string, object> { { "command", "set_mode" }, { "mode", skydiveActMode ? "act" : "guide" } });
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Idle, "Skydive готов", true, false);
             }
             else if (kind == "listening")
             {
                 voiceReady = true; voiceListening = true; voiceErrorPending = false;
                 voiceButton.Text = "Выключить голос"; StyleVoiceButton(true, true, false);
                 SetVoiceStatus("Слушаю… задайте вопрос вслух", Palette.Green); voiceMeter.SetInput(0.04f, true);
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Listening, "Слушаю… говорите свободно", true, true);
             }
             else if (kind == "speech_start")
             {
                 voiceErrorPending = false; SetVoiceStatus("Слышу речь…", Palette.CyanBright);
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Hearing, "Слышу вас…", voiceReady, voiceListening);
             }
             else if (kind == "transcribing")
             {
                 SetVoiceStatus("Распознаю русскую речь…", Palette.CyanSoft);
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Thinking, "Распознаю речь…", voiceReady, voiceListening);
             }
             else if (kind == "speech")
             {
                 voiceErrorPending = false;
                 string text = VoiceText(data, "text"); long ms = (long)Math.Round(VoiceNumber(data, "stt_ms"));
                 SetVoiceStatus("«" + text + "»  ·  " + ms.ToString() + " мс", Palette.TextSoft);
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Thinking, "«" + text + "»", voiceReady, voiceListening);
             }
             else if (kind == "thinking")
             {
-                SetVoiceStatus("Думаю над ответом через DeepSeek Harness…", Palette.Gold);
+                SetVoiceStatus("Смотрю на экран и думаю через DeepSeek Harness…", Palette.Gold);
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Thinking, "Смотрю на экран и думаю…", voiceReady, voiceListening);
             }
             else if (kind == "answer")
             {
@@ -545,16 +651,30 @@ namespace HarnessOverlayApp
                     double ms = VoiceNumber(data, "total_ms"); string time = (ms / 1000.0).ToString("0.0");
                     SetVoiceStatus("Ответ DeepSeek Harness готов за " + time + " с · " + answer, Palette.Green);
                 }
+                string hud = VoiceText(data, "hud_status");
+                if (skydivePill != null && !skydivePill.IsDisposed)
+                    skydivePill.SetVoiceState(voiceListening ? SkydiveVisualState.Listening : SkydiveVisualState.Idle, hud.Length > 0 ? hud : "Готово", voiceReady, voiceListening);
+            }
+            else if (kind == "aborted")
+            {
+                SetVoiceStatus("Остановлено.", Palette.Gold);
+                if (skydivePill != null && !skydivePill.IsDisposed)
+                    skydivePill.SetVoiceState(voiceListening ? SkydiveVisualState.Listening : SkydiveVisualState.Idle, "Остановлено", voiceReady, voiceListening);
             }
             else if (kind == "idle")
             {
-                if (voiceListening) SetVoiceStatus("Слушаю… задайте вопрос вслух", Palette.Green);
+                if (voiceListening)
+                {
+                    SetVoiceStatus("Слушаю… задайте вопрос вслух", Palette.Green);
+                    if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Listening, "Слушаю… говорите свободно", voiceReady, true);
+                }
             }
             else if (kind == "error")
             {
                 voiceErrorPending = true; string message = VoiceText(data, "message");
                 SetVoiceStatus(message.Length > 0 ? message : "Голосовой помощник сообщил об ошибке.", Palette.Red);
                 if (!voiceReady) { voiceButton.Text = "Повторить запуск"; StyleVoiceButton(true, false, true); }
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Error, message, voiceReady, voiceListening);
             }
             else if (kind == "stopped")
             {
@@ -564,12 +684,14 @@ namespace HarnessOverlayApp
                     voiceButton.Text = "Включить голос"; StyleVoiceButton(true, false, voiceErrorPending);
                     if (!voiceErrorPending) SetVoiceStatus("Микрофон выключен · нажмите «Включить голос»", Palette.TextSoft);
                 }
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Idle, "Skydive · Микрофон выключен", voiceReady, false);
             }
             else if (kind == "exited")
             {
                 voiceReady = false; voiceListening = false; voiceMeter.SetInput(0f, false);
                 voiceButton.Text = "Запустить голос"; StyleVoiceButton(true, false, voiceErrorPending);
                 if (!voiceErrorPending) SetVoiceStatus(VoiceText(data, "message"), Palette.Gold);
+                if (skydivePill != null && !skydivePill.IsDisposed) skydivePill.SetVoiceState(SkydiveVisualState.Error, "Голосовой модуль остановлен", false, false);
             }
         }
 
@@ -615,11 +737,13 @@ namespace HarnessOverlayApp
             trayMenu.Font = new Font("Segoe UI", 9.5F, FontStyle.Regular, GraphicsUnit.Point);
             trayMenu.ShowImageMargin = false;
             trayMenu.Items.Add("Открыть панель").Click += delegate { ShowPanel(); };
+            trayMenu.Items.Add("Показать / скрыть Skydive HUD").Click += delegate { ToggleSkydivePill(); };
             trayMenu.Items.Add("Скрыть все подсказки").Click += async delegate { await ClearOverlayAsync(); };
+            trayMenu.Items.Add("Стоп (Kill Switch)").Click += delegate { TriggerKillSwitch(); };
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("Выход").Click += delegate { Close(); };
             tray = new NotifyIcon();
-            tray.Icon = Icon ?? SystemIcons.Application; tray.Text = "Harness Overlay"; tray.ContextMenuStrip = trayMenu;
+            tray.Icon = Icon ?? SystemIcons.Application; tray.Text = "Harness Overlay · Skydive"; tray.ContextMenuStrip = trayMenu;
             tray.MouseDoubleClick += delegate(object s, MouseEventArgs e) { if (e.Button == MouseButtons.Left) ShowPanel(); };
             // Register with the notification area once the message loop is running (OnShown).
             statusTimer = new Timer(); statusTimer.Interval = 3000;
@@ -631,6 +755,26 @@ namespace HarnessOverlayApp
                 // fallback also lets the user cancel if focus is taken by another window.
                 if (picking && !closing && (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0)
                     FinishPick(null, Point.Empty, true);
+            };
+            killSwitchTimer = new Timer(); killSwitchTimer.Interval = 45;
+            killSwitchTimer.Tick += delegate
+            {
+                if (closing || picking) { escWasDown = false; return; }
+                bool down = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE) & 0x8000) != 0;
+                if (down && !escWasDown)
+                {
+                    DateTime now = DateTime.UtcNow;
+                    if ((now - lastEscPress).TotalMilliseconds <= 550)
+                    {
+                        lastEscPress = DateTime.MinValue;
+                        TriggerKillSwitch();
+                    }
+                    else
+                    {
+                        lastEscPress = now;
+                    }
+                }
+                escWasDown = down;
             };
         }
 
@@ -993,8 +1137,9 @@ namespace HarnessOverlayApp
                 bool h = NativeMethods.RegisterHotKey(Handle, HotkeyToggle, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.H);
                 bool l = NativeMethods.RegisterHotKey(Handle, HotkeyClear, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.L);
                 bool v = NativeMethods.RegisterHotKey(Handle, HotkeyVoice, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.V);
+                bool s = NativeMethods.RegisterHotKey(Handle, HotkeySkydive, NativeMethods.MOD_CONTROL | NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, (uint)Keys.S);
                 hotkeysRegistered = true;
-                if (!h || !l || !v) { /* The buttons remain available if another application owns a shortcut. */ }
+                if (!h || !l || !v || !s) { /* The buttons remain available if another application owns a shortcut. */ }
             }
         }
 
@@ -1005,6 +1150,7 @@ namespace HarnessOverlayApp
                 NativeMethods.UnregisterHotKey(Handle, HotkeyToggle);
                 NativeMethods.UnregisterHotKey(Handle, HotkeyClear);
                 NativeMethods.UnregisterHotKey(Handle, HotkeyVoice);
+                NativeMethods.UnregisterHotKey(Handle, HotkeySkydive);
                 hotkeysRegistered = false;
             }
             base.OnHandleDestroyed(e);
@@ -1018,6 +1164,7 @@ namespace HarnessOverlayApp
                 if (id == HotkeyToggle) { TogglePanel(); return; }
                 if (id == HotkeyClear) { if (!picking && !mutating) { var ignored = ClearOverlayAsync(); } return; }
                 if (id == HotkeyVoice) { ToggleVoice(); return; }
+                if (id == HotkeySkydive) { ToggleSkydivePill(); return; }
             }
             base.WndProc(ref m);
         }
@@ -1072,6 +1219,8 @@ namespace HarnessOverlayApp
             base.OnShown(e);
             // Register with the notification area once the window and message loop are live.
             if (tray != null) tray.Visible = true;
+            if (skydivePill != null && !skydivePill.IsDisposed) { skydivePill.Show(); skydivePill.TopMost = true; }
+            if (killSwitchTimer != null) killSwitchTimer.Start();
             StartVoiceWorker();
             statusTimer.Start();
             await RefreshStatus(true);
@@ -1083,8 +1232,11 @@ namespace HarnessOverlayApp
         {
             closing = true;
             statusTimer.Stop(); pickTimer.Stop();
+            if (killSwitchTimer != null) killSwitchTimer.Stop();
             picking = false; ClosePickSurface();
+            if (skydivePill != null && !skydivePill.IsDisposed) { try { skydivePill.Hide(); skydivePill.Close(); } catch { } }
             if (tray != null) tray.Visible = false;
+            try { if (skydiveAgent != null) skydiveAgent.Cancel(); } catch { }
             try { if (voice != null) voice.Stop(); } catch { }
             try { bridge.Call("close", null); } catch { }
             base.OnFormClosing(e);
@@ -1094,10 +1246,13 @@ namespace HarnessOverlayApp
         {
             if (statusTimer != null) statusTimer.Dispose();
             if (pickTimer != null) pickTimer.Dispose();
+            if (killSwitchTimer != null) killSwitchTimer.Dispose();
             ClosePickSurface();
+            if (skydivePill != null) { try { skydivePill.Dispose(); } catch { } }
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
             if (trayMenu != null) trayMenu.Dispose();
             if (ownedIcon != null) ownedIcon.Dispose();
+            try { if (skydiveAgent != null) skydiveAgent.Dispose(); } catch { }
             try { if (voice != null) voice.Dispose(); } catch { }
             tips.Dispose();
             base.OnFormClosed(e);

@@ -2,7 +2,7 @@
 // Manual CLI: same local temp IPC and rendering engine as the MCP server.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { show, clear, close, status } from './dsh-bundle/overlay-core.mjs';
+import { show, clear, close, status, ambient, cursor } from './dsh-bundle/overlay-core.mjs';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 function usage() {
@@ -45,8 +45,10 @@ function parseFlags(argv) {
       const parts = value.split(',').map(part => part.trim());
       if (parts.length !== 4 || parts.some(part => part === '' || !Number.isFinite(Number(part)))) throw new Error('--target-rect expects X,Y,W,H as four numbers');
       result.target_rect = { x: Number(parts[0]), y: Number(parts[1]), width: Number(parts[2]), height: Number(parts[3]) };
-    } else if (key === 'text' || key === 'id' || key === 'anchor' || key === 'placement' || key === 'action-label' || key === 'action-text') {
+    } else if (key === 'text' || key === 'id' || key === 'anchor' || key === 'placement' || key === 'action-label' || key === 'action-text' || key === 'mode' || key === 'label') {
       result[jsKey] = value;
+    } else if (key === 'active' || key === 'visible' || key === 'ripple') {
+      result[jsKey] = value !== 'false' && value !== '0';
     } else throw new Error('Unknown option --' + key);
   }
   return result;
@@ -58,7 +60,9 @@ async function main() {
     const input = parseFlags(rest);
     if (input.help) { console.log(usage()); return; }
     result = await show(projectRoot, input);
-  } else if (command === 'clear') result = await clear(projectRoot);
+  } else if (command === 'ambient') result = await ambient(projectRoot, parseFlags(rest));
+  else if (command === 'cursor') result = await cursor(projectRoot, parseFlags(rest));
+  else if (command === 'clear') result = await clear(projectRoot);
   else if (command === 'close') result = await close(projectRoot);
   else if (command === 'status') result = await status(projectRoot);
   else { console.error(usage()); process.exitCode = 2; return; }

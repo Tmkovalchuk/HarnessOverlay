@@ -1,0 +1,539 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+namespace HarnessOverlayApp
+{
+    /// <summary>Native in-process Skydive agent powered by DeepSeek Flash (Vision + Tool Calling, thinking disabled) in a multi-step See-Think-Act loop.</summary>
+    public sealed class SkydiveAgent : IDisposable
+    {
+        private const string Endpoint = "https://api.deepseek.com/chat/completions";
+        private const string ModelId = "deepseek-flash";
+        private const int MaxSteps = 10;
+
+        private readonly string projectRoot;
+        private readonly OverlayBridge bridge;
+        private readonly int selfPid;
+        private readonly HttpClient http;
+        private readonly object runGate = new object();
+        private CancellationTokenSource activeCts;
+
+        public event Action<SkydiveVisualState, string> StatusChanged;
+
+        public SkydiveAgent(string root, OverlayBridge overlayBridge)
+        {
+            projectRoot = root;
+            bridge = overlayBridge;
+            selfPid = Process.GetCurrentProcess().Id;
+            try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072; } catch { }
+            http = new HttpClient();
+            http.Timeout = TimeSpan.FromSeconds(30);
+        }
+
+        private string ResolveApiKey()
+        {
+            string key = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+            if (!String.IsNullOrWhiteSpace(key)) return key.Trim();
+            try
+            {
+                string f = Path.Combine(projectRoot, "app", "deepseek.key");
+                if (File.Exists(f))
+                {
+                    string v = File.ReadAllText(f).Trim();
+                    if (v.Length > 0) return v;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public bool HasApiKey { get { return !String.IsNullOrEmpty(ResolveApiKey()); } }
+
+        public void Cancel()
+        {
+            lock (runGate)
+            {
+                if (activeCts != null)
+                {
+                    try { activeCts.Cancel(); } catch { }
+                    try { activeCts.Dispose(); } catch { }
+                    activeCts = null;
+                }
+            }
+            SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", false }, { "mode", "idle" } }, null);
+            SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "cursor" }, { "visible", false } }, null);
+        }
+
+        public void StartTask(string task, bool actMode)
+        {
+            if (String.IsNullOrWhiteSpace(task)) return;
+            CancellationTokenSource cts;
+            lock (runGate)
+            {
+                if (activeCts != null)
+                {
+                    try { activeCts.Cancel(); } catch { }
+                    try { activeCts.Dispose(); } catch { }
+                }
+                cts = new CancellationTokenSource();
+                activeCts = cts;
+            }
+            Task.Run(async delegate { await RunLoopAsync(task.Trim(), actMode, cts.Token); });
+        }
+
+        private void Emit(SkydiveVisualState state, string msg)
+        {
+            var h = StatusChanged;
+            if (h != null) { try { h(state, msg); } catch { } }
+        }
+
+        private async Task RunLoopAsync(string task, bool actMode, CancellationToken ct)
+        {
+            string apiKey = ResolveApiKey();
+            if (String.IsNullOrEmpty(apiKey))
+            {
+                Emit(SkydiveVisualState.Error, "Не задан DEEPSEEK_API_KEY");
+                return;
+            }
+
+            var history = new List<string>();
+            int maxSteps = actMode ? MaxSteps : 1;
+
+            try
+            {
+                SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", true }, { "mode", "thinking" } }, bridge);
+
+                for (int step = 1; step <= maxSteps; step++)
+                {
+                    if (ct.IsCancellationRequested) break;
+
+                    Emit(SkydiveVisualState.Thinking, actMode ? ("Шаг " + step + " · Смотрю экран…") : "Смотрю экран…");
+
+                    // Clear old overlay briefly before taking a clean screenshot on step > 1
+                    if (step > 1)
+                    {
+                        SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
+                        await Task.Delay(55, ct);
+                    }
+
+                    ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
+                    if (ct.IsCancellationRequested) break;
+
+                    var sw = Stopwatch.StartNew();
+                    ToolCallResult call = await CallDeepSeekAsync(apiKey, task, actMode, snap, history, step, ct);
+                    long apiMs = sw.ElapsedMilliseconds;
+                    if (ct.IsCancellationRequested) break;
+
+                    if (call == null)
+                    {
+                        Emit(SkydiveVisualState.Error, "Нет ответа от DeepSeek Flash");
+                        break;
+                    }
+                    if (!String.IsNullOrEmpty(call.Error))
+                    {
+                        Emit(SkydiveVisualState.Error, call.Error);
+                        break;
+                    }
+
+                    string name = call.Name ?? "";
+                    var args = call.Args ?? new Dictionary<string, object>();
+
+                    if (name == "done")
+                    {
+                        string summary = GetStr(args, "summary");
+                        if (String.IsNullOrEmpty(summary)) summary = "Готово";
+                        Emit(SkydiveVisualState.Idle, summary + " (" + apiMs + " мс)");
+                        break;
+                    }
+
+                    // Resolve target box/point from Set-of-Marks or normalized 0..1000 coordinates
+                    int tx, ty, rx, ry, rw, rh;
+                    string resolvedLabel;
+                    bool hasTarget = ResolveTarget(snap, args, out tx, out ty, out rx, out ry, out rw, out rh, out resolvedLabel);
+
+                    if (!actMode || name == "highlight")
+                    {
+                        string caption = GetStr(args, "label");
+                        if (String.IsNullOrEmpty(caption)) caption = resolvedLabel.Length > 0 ? ("Нажмите «" + resolvedLabel + "»") : "Нажмите сюда";
+                        if (hasTarget)
+                        {
+                            ShowPencilTarget(caption, rx, ry, rw, rh, tx, ty, "Sky", "guide");
+                            Emit(SkydiveVisualState.Idle, "Показала · " + apiMs + " мс");
+                        }
+                        else
+                        {
+                            ShowPlainCard(caption);
+                            Emit(SkydiveVisualState.Idle, caption);
+                        }
+                        break;
+                    }
+
+                    // ---------- ACT MODE ("Сделай") ----------
+                    SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", true }, { "mode", "acting" } }, null);
+
+                    if (name == "click" || name == "double_click" || name == "right_click")
+                    {
+                        if (!hasTarget)
+                        {
+                            history.Add("Step " + step + ": click failed (no coordinates)");
+                            continue;
+                        }
+                        string lbl = GetStr(args, "label");
+                        if (String.IsNullOrEmpty(lbl)) lbl = resolvedLabel.Length > 0 ? resolvedLabel : "элемент";
+                        ShowPencilTarget("Нажимаю: " + lbl, rx, ry, rw, rh, tx, ty, "Нажимаю", "act");
+                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Нажимаю «" + lbl + "» (" + apiMs + " мс)");
+
+                        await Task.Delay(140, ct);
+                        bool mouseWins;
+                        bool ok = SkydiveNative.GlideAndClick(tx, ty, name == "double_click", name == "right_click", ct, out mouseWins);
+                        if (mouseWins)
+                        {
+                            Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью");
+                            break;
+                        }
+                        history.Add("Step " + step + ": " + name + " '" + lbl + "' at (" + tx + "," + ty + ") -> " + (ok ? "ok" : "cancelled"));
+                        if (!ok) break;
+                    }
+                    else if (name == "type_text")
+                    {
+                        string text = GetStr(args, "text");
+                        bool enter = GetBool(args, "press_enter", false);
+                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Печатаю (" + apiMs + " мс)");
+                        bool ok = SkydiveNative.TypeText(text, enter);
+                        history.Add("Step " + step + ": type_text len=" + text.Length + " enter=" + enter + " -> " + (ok ? "ok" : "fail"));
+                    }
+                    else if (name == "press_key")
+                    {
+                        string key = GetStr(args, "key");
+                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Клавиша " + key.ToUpperInvariant() + " (" + apiMs + " мс)");
+                        bool ok = SkydiveNative.PressKeyCombo(key);
+                        history.Add("Step " + step + ": press_key '" + key + "' -> " + (ok ? "ok" : "fail"));
+                    }
+                    else if (name == "scroll")
+                    {
+                        string dir = GetStr(args, "direction").ToLowerInvariant();
+                        int amt = GetInt(args, "amount", 3);
+                        int delta = (dir == "up" ? 1 : -1) * Math.Max(1, Math.Min(10, amt)) * 140;
+                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Прокрутка (" + apiMs + " мс)");
+                        SkydiveNative.ScrollWheel(delta);
+                        history.Add("Step " + step + ": scroll " + dir + " " + amt);
+                    }
+                    else
+                    {
+                        history.Add("Step " + step + ": unknown tool " + name);
+                    }
+
+                    // Give the target application time to update its UI before the next screenshot
+                    await Task.Delay(320, ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                Emit(SkydiveVisualState.Idle, "Остановлено");
+            }
+            catch (Exception ex)
+            {
+                Emit(SkydiveVisualState.Error, "Ошибка: " + ex.Message);
+            }
+            finally
+            {
+                SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", false }, { "mode", "idle" } }, null);
+            }
+        }
+
+        private void ShowPencilTarget(string caption, int rx, int ry, int rw, int rh, int tx, int ty, string cursorLabel, string cursorMode)
+        {
+            SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object>
+            {
+                { "action", "cursor" }, { "visible", true }, { "x", tx }, { "y", ty },
+                { "label", cursorLabel }, { "mode", cursorMode }, { "ripple", true }
+            }, null);
+
+            SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object>
+            {
+                { "action", "show" }, { "id", "skydive-step" }, { "text", caption },
+                { "width", 360 }, { "font_size", 18 }, { "placement", "auto" },
+                { "target_rect", new Dictionary<string, object> { { "x", rx }, { "y", ry }, { "width", rw }, { "height", rh } } }
+            }, bridge);
+        }
+
+        private void ShowPlainCard(string caption)
+        {
+            SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object>
+            {
+                { "action", "show" }, { "id", "skydive-step" }, { "text", caption },
+                { "width", 420 }, { "font_size", 19 }, { "anchor", "top-center" }
+            }, bridge);
+        }
+
+        private static bool ResolveTarget(ScreenSnapshot snap, Dictionary<string, object> args, out int tx, out int ty, out int rx, out int ry, out int rw, out int rh, out string label)
+        {
+            tx = ty = rx = ry = rw = rh = 0;
+            label = "";
+
+            int markId = GetInt(args, "mark", -1);
+            if (markId > 0 && snap.Marks != null)
+            {
+                foreach (var m in snap.Marks)
+                {
+                    if (m.Id == markId)
+                    {
+                        rx = m.X; ry = m.Y; rw = Math.Max(16, m.Width); rh = Math.Max(16, m.Height);
+                        tx = m.CenterX; ty = m.CenterY;
+                        label = m.Name;
+                        return true;
+                    }
+                }
+            }
+
+            int nx = GetInt(args, "x", -1);
+            int ny = GetInt(args, "y", -1);
+            if (nx >= 0 && nx <= 1000 && ny >= 0 && ny <= 1000)
+            {
+                tx = snap.ScreenLeft + (int)Math.Round(nx * snap.ScreenWidth / 1000.0);
+                ty = snap.ScreenTop + (int)Math.Round(ny * snap.ScreenHeight / 1000.0);
+                int nw = GetInt(args, "width", 0);
+                int nh = GetInt(args, "height", 0);
+                rw = nw > 5 ? (int)Math.Round(nw * snap.ScreenWidth / 1000.0) : 76;
+                rh = nh > 5 ? (int)Math.Round(nh * snap.ScreenHeight / 1000.0) : 44;
+                rw = Math.Max(26, Math.Min(500, rw));
+                rh = Math.Max(22, Math.Min(300, rh));
+                rx = tx - rw / 2;
+                ry = ty - rh / 2;
+                label = GetStr(args, "label");
+                return true;
+            }
+            return false;
+        }
+
+        private sealed class ToolCallResult
+        {
+            public string Name;
+            public Dictionary<string, object> Args;
+            public string Error;
+        }
+
+        private async Task<ToolCallResult> CallDeepSeekAsync(string apiKey, string task, bool actMode, ScreenSnapshot snap, List<string> history, int step, CancellationToken ct)
+        {
+            var sbMarks = new StringBuilder();
+            if (snap.Marks != null && snap.Marks.Count > 0)
+            {
+                sbMarks.Append("Numbered UI marks (yellow badges on screenshot): ");
+                for (int i = 0; i < snap.Marks.Count; i++)
+                {
+                    var m = snap.Marks[i];
+                    if (i > 0) sbMarks.Append(", ");
+                    sbMarks.Append("[").Append(m.Id).Append("] ").Append(m.Name).Append(" (").Append(m.Type).Append(")");
+                }
+                sbMarks.Append(".");
+            }
+
+            string sysPrompt = actMode
+                ? "You are Skydive, an ultra-fast Windows desktop autonomous agent. You see the live screenshot with optional yellow numbered marks [1]..[N]. Coordinates x,y are normalized 0..1000 (0,0 top-left, 1000,1000 bottom-right). Prefer passing `mark` when a yellow badge covers the exact target; otherwise pass exact visual `x,y` (works in Fusion 360, games, custom UI). Perform ONE crisp tool call per step to accomplish the user's goal. Call `done` with a short Russian summary as soon as the task is complete."
+                : "You are Skydive in GUIDE mode ('Покажи'). You must NOT click. Look at the screenshot and call `highlight` with either `mark` (if a yellow badge matches) or exact visual normalized `x,y` (0..1000) and a short Russian `label` telling the user what to click.";
+
+            var userText = new StringBuilder();
+            userText.Append("Task: ").Append(task).Append("\n");
+            if (!String.IsNullOrEmpty(snap.WindowTitle))
+                userText.Append("Active window: ").Append(snap.WindowTitle).Append(" (").Append(snap.ProcessName).Append(")\n");
+            if (sbMarks.Length > 0) userText.Append(sbMarks.ToString()).Append("\n");
+            if (history.Count > 0)
+            {
+                userText.Append("Previous steps:\n");
+                foreach (string h in history) userText.Append("- ").Append(h).Append("\n");
+            }
+            userText.Append("Step ").Append(step).Append(": choose the next tool call.");
+
+            var payload = new Dictionary<string, object>
+            {
+                { "model", ModelId },
+                { "thinking", new Dictionary<string, object> { { "type", "disabled" } } },
+                { "tool_choice", "required" },
+                { "max_tokens", 220 },
+                { "temperature", 0.1 },
+                { "messages", new object[]
+                    {
+                        new Dictionary<string, object> { { "role", "system" }, { "content", sysPrompt } },
+                        new Dictionary<string, object>
+                        {
+                            { "role", "user" },
+                            { "content", new object[]
+                                {
+                                    new Dictionary<string, object> { { "type", "text" }, { "text", userText.ToString() } },
+                                    new Dictionary<string, object> { { "type", "image_url" }, { "image_url", new Dictionary<string, object> { { "url", "data:image/jpeg;base64," + snap.JpegBase64 } } } }
+                                }
+                            }
+                        }
+                    }
+                },
+                { "tools", BuildTools(actMode) }
+            };
+
+            var ser = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 };
+            string jsonBody = ser.Serialize(payload);
+
+            using (var req = new HttpRequestMessage(HttpMethod.Post, Endpoint))
+            {
+                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+                req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+                using (var resp = await http.SendAsync(req, ct))
+                {
+                    string raw = await resp.Content.ReadAsStringAsync();
+                    if (!resp.IsSuccessStatusCode)
+                    {
+                        return new ToolCallResult { Error = "DeepSeek HTTP " + (int)resp.StatusCode };
+                    }
+                    var root = ser.Deserialize<Dictionary<string, object>>(raw);
+                    var choices = root != null && root.ContainsKey("choices") ? root["choices"] as System.Collections.ArrayList : null;
+                    if (choices == null || choices.Count == 0) return new ToolCallResult { Error = "Пустой ответ API" };
+                    var first = choices[0] as Dictionary<string, object>;
+                    var msg = first != null && first.ContainsKey("message") ? first["message"] as Dictionary<string, object> : null;
+                    var calls = msg != null && msg.ContainsKey("tool_calls") ? msg["tool_calls"] as System.Collections.ArrayList : null;
+                    if (calls == null || calls.Count == 0)
+                    {
+                        string txt = msg != null && msg.ContainsKey("content") ? Convert.ToString(msg["content"]) : "";
+                        return new ToolCallResult { Name = "done", Args = new Dictionary<string, object> { { "summary", String.IsNullOrWhiteSpace(txt) ? "Готово" : txt.Trim() } } };
+                    }
+                    var tc = calls[0] as Dictionary<string, object>;
+                    var fn = tc != null && tc.ContainsKey("function") ? tc["function"] as Dictionary<string, object> : null;
+                    string fnName = fn != null && fn.ContainsKey("name") ? Convert.ToString(fn["name"]) : "";
+                    string fnArgsRaw = fn != null && fn.ContainsKey("arguments") ? Convert.ToString(fn["arguments"]) : "{}";
+                    Dictionary<string, object> parsedArgs = null;
+                    try { parsedArgs = ser.Deserialize<Dictionary<string, object>>(fnArgsRaw); } catch { parsedArgs = new Dictionary<string, object>(); }
+                    return new ToolCallResult { Name = fnName, Args = parsedArgs ?? new Dictionary<string, object>() };
+                }
+            }
+        }
+
+        private static object[] BuildTools(bool actMode)
+        {
+            var list = new List<object>();
+            list.Add(ToolDef("highlight", "Draw a hand-drawn pencil circle and arrow on a UI element to guide the user.",
+                new Dictionary<string, object>
+                {
+                    { "mark", Prop("integer", "Yellow mark number if available") },
+                    { "x", Prop("integer", "Normalized center X (0-1000)") },
+                    { "y", Prop("integer", "Normalized center Y (0-1000)") },
+                    { "width", Prop("integer", "Optional normalized width (0-1000)") },
+                    { "height", Prop("integer", "Optional normalized height (0-1000)") },
+                    { "label", Prop("string", "Short Russian instruction") }
+                }, new[] { "label" }));
+
+            if (actMode)
+            {
+                list.Add(ToolDef("click", "Left-click a UI element by mark number or normalized x,y (0-1000).",
+                    new Dictionary<string, object>
+                    {
+                        { "mark", Prop("integer", "Yellow mark number if available") },
+                        { "x", Prop("integer", "Normalized X (0-1000)") },
+                        { "y", Prop("integer", "Normalized Y (0-1000)") },
+                        { "label", Prop("string", "Short Russian name of element") }
+                    }, new string[0]));
+
+                list.Add(ToolDef("double_click", "Double-click a UI element.",
+                    new Dictionary<string, object>
+                    {
+                        { "mark", Prop("integer", "Yellow mark number") },
+                        { "x", Prop("integer", "Normalized X (0-1000)") },
+                        { "y", Prop("integer", "Normalized Y (0-1000)") },
+                        { "label", Prop("string", "Element name") }
+                    }, new string[0]));
+
+                list.Add(ToolDef("right_click", "Right-click a UI element.",
+                    new Dictionary<string, object>
+                    {
+                        { "mark", Prop("integer", "Yellow mark number") },
+                        { "x", Prop("integer", "Normalized X (0-1000)") },
+                        { "y", Prop("integer", "Normalized Y (0-1000)") },
+                        { "label", Prop("string", "Element name") }
+                    }, new string[0]));
+
+                list.Add(ToolDef("type_text", "Type text into the currently focused field.",
+                    new Dictionary<string, object>
+                    {
+                        { "text", Prop("string", "Text to type") },
+                        { "press_enter", Prop("boolean", "Press Enter after typing") }
+                    }, new[] { "text" }));
+
+                list.Add(ToolDef("press_key", "Press a keyboard key or shortcut (e.g. 'c', 'enter', 'ctrl+s', 'esc').",
+                    new Dictionary<string, object>
+                    {
+                        { "key", Prop("string", "Key or combo") }
+                    }, new[] { "key" }));
+
+                list.Add(ToolDef("scroll", "Scroll the mouse wheel up or down.",
+                    new Dictionary<string, object>
+                    {
+                        { "direction", Prop("string", "up or down") },
+                        { "amount", Prop("integer", "Notches 1-10") }
+                    }, new[] { "direction" }));
+
+                list.Add(ToolDef("done", "Finish the task when the user's goal is achieved.",
+                    new Dictionary<string, object>
+                    {
+                        { "summary", Prop("string", "Short Russian summary of what was done") }
+                    }, new[] { "summary" }));
+            }
+            return list.ToArray();
+        }
+
+        private static Dictionary<string, object> Prop(string type, string desc)
+        {
+            return new Dictionary<string, object> { { "type", type }, { "description", desc } };
+        }
+
+        private static Dictionary<string, object> ToolDef(string name, string desc, Dictionary<string, object> props, string[] req)
+        {
+            return new Dictionary<string, object>
+            {
+                { "type", "function" },
+                { "function", new Dictionary<string, object>
+                    {
+                        { "name", name },
+                        { "description", desc },
+                        { "parameters", new Dictionary<string, object>
+                            {
+                                { "type", "object" },
+                                { "properties", props },
+                                { "required", req }
+                            }
+                        }
+                    }
+                }
+            };
+        }
+
+        private static string GetStr(Dictionary<string, object> d, string k)
+        {
+            object v; return (d != null && d.TryGetValue(k, out v) && v != null) ? Convert.ToString(v).Trim() : "";
+        }
+
+        private static int GetInt(Dictionary<string, object> d, string k, int fallback)
+        {
+            object v;
+            if (d == null || !d.TryGetValue(k, out v) || v == null) return fallback;
+            try { return Convert.ToInt32(Math.Round(Convert.ToDouble(v, System.Globalization.CultureInfo.InvariantCulture))); } catch { return fallback; }
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string k, bool fallback)
+        {
+            object v;
+            if (d == null || !d.TryGetValue(k, out v) || v == null) return fallback;
+            try { return Convert.ToBoolean(v); } catch { return fallback; }
+        }
+
+        public void Dispose()
+        {
+            Cancel();
+            try { http.Dispose(); } catch { }
+        }
+    }
+}

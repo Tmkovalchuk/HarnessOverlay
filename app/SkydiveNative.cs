@@ -1,0 +1,452 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Automation;
+using System.Windows.Forms;
+
+namespace HarnessOverlayApp
+{
+    public sealed class UiMark
+    {
+        public int Id;
+        public string Name;
+        public string Type;
+        public int X;
+        public int Y;
+        public int Width;
+        public int Height;
+        public int CenterX { get { return X + Width / 2; } }
+        public int CenterY { get { return Y + Height / 2; } }
+    }
+
+    public sealed class ScreenSnapshot
+    {
+        public string JpegBase64;
+        public int ScreenLeft;
+        public int ScreenTop;
+        public int ScreenWidth;
+        public int ScreenHeight;
+        public string WindowTitle;
+        public string ProcessName;
+        public List<UiMark> Marks = new List<UiMark>();
+        public long CaptureMs;
+    }
+
+    /// <summary>Zero-subprocess native Windows engine: fast screen capture, UIA Set-of-Marks, SendInput with Mouse Wins, and 1ms Overlay IPC.</summary>
+    public static class SkydiveNative
+    {
+        [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+        [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public UIntPtr dwExtraInfo; }
+        [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
+        [StructLayout(LayoutKind.Explicit)] public struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
+
+        [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
+        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+        [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT pt);
+        [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
+
+        private const uint INPUT_MOUSE = 0;
+        private const uint INPUT_KEYBOARD = 1;
+        private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+        private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+        private const uint MOUSEEVENTF_WHEEL = 0x0800;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+        private const uint KEYEVENTF_UNICODE = 0x0004;
+        private const uint GA_ROOT = 2;
+
+        private static readonly ImageCodecInfo JpegCodec = FindJpegCodec();
+
+        private static ImageCodecInfo FindJpegCodec()
+        {
+            foreach (var c in ImageCodecInfo.GetImageEncoders())
+                if (c.FormatID == ImageFormat.Jpeg.Guid) return c;
+            return null;
+        }
+
+        public static ScreenSnapshot CaptureScreenWithMarks(int excludePid, int maxMarks)
+        {
+            var sw = Stopwatch.StartNew();
+            var snap = new ScreenSnapshot();
+            Rectangle bounds = SystemInformation.VirtualScreen;
+            snap.ScreenLeft = bounds.Left;
+            snap.ScreenTop = bounds.Top;
+            snap.ScreenWidth = bounds.Width;
+            snap.ScreenHeight = bounds.Height;
+
+            // 1. Collect foreground window + UIA marks in-process (~25-60ms)
+            CollectUiaMarks(snap, excludePid, maxMarks);
+
+            // 2. Capture screen & downscale to <= 1280px wide for fast DeepSeek Flash Vision (~15-30ms)
+            int targetW = bounds.Width > 1280 ? 1280 : bounds.Width;
+            int targetH = (int)Math.Round(bounds.Height * (targetW / (double)bounds.Width));
+            if (targetH < 64) targetH = 64;
+
+            using (var raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
+            {
+                using (var gRaw = Graphics.FromImage(raw))
+                {
+                    gRaw.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                }
+                using (var scaled = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb))
+                using (var g = Graphics.FromImage(scaled))
+                {
+                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.DrawImage(raw, 0, 0, targetW, targetH);
+
+                    // Draw crisp Set-of-Marks numbered badges onto the JPEG sent to the VLM
+                    double sx = targetW / (double)bounds.Width;
+                    double sy = targetH / (double)bounds.Height;
+                    DrawSetOfMarks(g, snap.Marks, bounds.Left, bounds.Top, sx, sy);
+
+                    using (var ms = new MemoryStream())
+                    {
+                        if (JpegCodec != null)
+                        {
+                            var ep = new EncoderParameters(1);
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 72L);
+                            scaled.Save(ms, JpegCodec, ep);
+                        }
+                        else
+                        {
+                            scaled.Save(ms, ImageFormat.Jpeg);
+                        }
+                        snap.JpegBase64 = Convert.ToBase64String(ms.ToArray());
+                    }
+                }
+            }
+
+            snap.CaptureMs = sw.ElapsedMilliseconds;
+            return snap;
+        }
+
+        private static void CollectUiaMarks(ScreenSnapshot snap, int excludePid, int maxMarks)
+        {
+            try
+            {
+                IntPtr fgHwnd = GetForegroundWindow();
+                uint fgPid = 0;
+                if (fgHwnd != IntPtr.Zero) GetWindowThreadProcessId(fgHwnd, out fgPid);
+
+                AutomationElement targetWin = null;
+                if (fgHwnd != IntPtr.Zero && (excludePid <= 0 || fgPid != (uint)excludePid))
+                {
+                    try { targetWin = AutomationElement.FromHandle(fgHwnd); } catch { targetWin = null; }
+                }
+                if (targetWin == null)
+                {
+                    var children = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+                    for (int i = 0; i < children.Count; i++)
+                    {
+                        try
+                        {
+                            var w = children[i];
+                            if (excludePid > 0 && w.Current.ProcessId == excludePid) continue;
+                            if (w.Current.IsOffscreen) continue;
+                            var wr = w.Current.BoundingRectangle;
+                            if (wr.IsEmpty || double.IsInfinity(wr.Width) || wr.Width < 160 || wr.Height < 100) continue;
+                            targetWin = w;
+                            break;
+                        }
+                        catch { }
+                    }
+                }
+                if (targetWin == null) return;
+
+                try { snap.WindowTitle = targetWin.Current.Name ?? ""; } catch { snap.WindowTitle = ""; }
+                try { using (var p = Process.GetProcessById(targetWin.Current.ProcessId)) snap.ProcessName = p.ProcessName; } catch { snap.ProcessName = ""; }
+
+                var cond = new OrCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)
+                );
+
+                var elems = targetWin.FindAll(TreeScope.Descendants, cond);
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                int nextId = 1;
+                int limit = Math.Min(elems.Count, 300);
+                for (int i = 0; i < limit && snap.Marks.Count < maxMarks; i++)
+                {
+                    try
+                    {
+                        var el = elems[i];
+                        if (el.Current.IsOffscreen) continue;
+                        string name = (el.Current.Name ?? "").Trim();
+                        if (name.Length == 0 || name.Length > 64) continue;
+                        var r = el.Current.BoundingRectangle;
+                        if (r.IsEmpty || double.IsInfinity(r.Width) || r.Width < 10 || r.Height < 10) continue;
+                        if (r.Width > 1200 || r.Height > 400) continue;
+                        if (r.Right < snap.ScreenLeft || r.Left > snap.ScreenLeft + snap.ScreenWidth) continue;
+                        if (r.Bottom < snap.ScreenTop || r.Top > snap.ScreenTop + snap.ScreenHeight) continue;
+                        string kind = el.Current.ControlType.ProgrammaticName.Replace("ControlType.", "");
+                        string key = kind + "|" + name + "|" + ((int)r.Left / 20) + "|" + ((int)r.Top / 20);
+                        if (!seen.Add(key)) continue;
+                        snap.Marks.Add(new UiMark
+                        {
+                            Id = nextId++,
+                            Name = name,
+                            Type = kind,
+                            X = (int)Math.Round(r.Left),
+                            Y = (int)Math.Round(r.Top),
+                            Width = (int)Math.Round(r.Width),
+                            Height = (int)Math.Round(r.Height)
+                        });
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        private static void DrawSetOfMarks(Graphics g, List<UiMark> marks, int vLeft, int vTop, double sx, double sy)
+        {
+            if (marks == null || marks.Count == 0) return;
+            using (var boxPen = new Pen(Color.FromArgb(200, 255, 209, 102), 1.4f))
+            using (var badgeBg = new SolidBrush(Color.FromArgb(235, 255, 215, 70)))
+            using (var badgeBorder = new Pen(Color.FromArgb(240, 15, 23, 42), 1f))
+            using (var txtBrush = new SolidBrush(Color.FromArgb(15, 23, 42)))
+            using (var font = new Font("Segoe UI", 8.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                foreach (var m in marks)
+                {
+                    float x = (float)((m.X - vLeft) * sx);
+                    float y = (float)((m.Y - vTop) * sy);
+                    float w = Math.Max(8f, (float)(m.Width * sx));
+                    float h = Math.Max(8f, (float)(m.Height * sy));
+                    g.DrawRectangle(boxPen, x, y, w, h);
+                    string tag = m.Id.ToString();
+                    SizeF sz = g.MeasureString(tag, font);
+                    float bw = Math.Max(15f, sz.Width + 4f);
+                    float bh = Math.Max(13f, sz.Height);
+                    float bx = Math.Max(1f, x);
+                    float by = Math.Max(1f, y - bh + 2f);
+                    g.FillRectangle(badgeBg, bx, by, bw, bh);
+                    g.DrawRectangle(badgeBorder, bx, by, bw, bh);
+                    g.DrawString(tag, font, txtBrush, bx + 2f, by);
+                }
+            }
+        }
+
+        public static bool GlideAndClick(int targetX, int targetY, bool doubleClick, bool rightClick, CancellationToken ct, out bool mouseWins)
+        {
+            mouseWins = false;
+            try
+            {
+                IntPtr hAt = WindowFromPoint(new POINT { X = targetX, Y = targetY });
+                if (hAt != IntPtr.Zero)
+                {
+                    IntPtr root = GetAncestor(hAt, GA_ROOT);
+                    if (root != IntPtr.Zero && root != GetForegroundWindow())
+                    {
+                        SetForegroundWindow(root);
+                        Thread.Sleep(65);
+                    }
+                }
+            }
+            catch { }
+
+            POINT start;
+            if (!GetCursorPos(out start)) return false;
+            int steps = 7;
+            int expectedX = start.X, expectedY = start.Y;
+            for (int i = 1; i <= steps; i++)
+            {
+                if (ct.IsCancellationRequested) return false;
+                POINT now;
+                if (i > 1 && GetCursorPos(out now))
+                {
+                    if (Math.Abs(now.X - expectedX) + Math.Abs(now.Y - expectedY) > 75)
+                    {
+                        mouseWins = true;
+                        return false;
+                    }
+                }
+                double t = (double)i / steps;
+                double ease = 1.0 - Math.Pow(1.0 - t, 3.0);
+                expectedX = (int)Math.Round(start.X + (targetX - start.X) * ease);
+                expectedY = (int)Math.Round(start.Y + (targetY - start.Y) * ease);
+                SetCursorPos(expectedX, expectedY);
+                Thread.Sleep(10);
+            }
+            if (ct.IsCancellationRequested) return false;
+            SetCursorPos(targetX, targetY);
+            Thread.Sleep(20);
+            uint downFlag = rightClick ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+            uint upFlag = rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+            var click = new INPUT[]
+            {
+                new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = downFlag } },
+                new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = upFlag } }
+            };
+            SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
+            if (doubleClick && !rightClick)
+            {
+                Thread.Sleep(45);
+                SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
+            }
+            return true;
+        }
+
+        public static bool TypeText(string text, bool pressEnter)
+        {
+            if (String.IsNullOrEmpty(text)) return false;
+            var keys = new List<INPUT>();
+            foreach (char ch in text)
+            {
+                if (ch == '\r' || ch == '\n') continue;
+                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE } });
+                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } });
+            }
+            if (pressEnter)
+            {
+                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = 0 } });
+                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = KEYEVENTF_KEYUP } });
+            }
+            if (keys.Count == 0) return false;
+            return SendInput((uint)keys.Count, keys.ToArray(), Marshal.SizeOf(typeof(INPUT))) == keys.Count;
+        }
+
+        public static bool PressKeyCombo(string combo)
+        {
+            if (String.IsNullOrWhiteSpace(combo)) return false;
+            string[] parts = combo.Trim().ToLowerInvariant().Split('+');
+            bool ctrl = false, alt = false, shift = false;
+            string main = "";
+            foreach (string raw in parts)
+            {
+                string p = raw.Trim();
+                if (p == "ctrl" || p == "control") ctrl = true;
+                else if (p == "alt") alt = true;
+                else if (p == "shift") shift = true;
+                else main = p;
+            }
+            ushort vk = ResolveVk(main);
+            if (vk == 0) return false;
+            var seq = new List<INPUT>();
+            if (ctrl) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x11 } });
+            if (alt) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x12 } });
+            if (shift) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x10 } });
+            seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = vk } });
+            seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = vk, dwFlags = KEYEVENTF_KEYUP } });
+            if (shift) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x10, dwFlags = KEYEVENTF_KEYUP } });
+            if (alt) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x12, dwFlags = KEYEVENTF_KEYUP } });
+            if (ctrl) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x11, dwFlags = KEYEVENTF_KEYUP } });
+            return SendInput((uint)seq.Count, seq.ToArray(), Marshal.SizeOf(typeof(INPUT))) == seq.Count;
+        }
+
+        private static ushort ResolveVk(string k)
+        {
+            if (String.IsNullOrEmpty(k)) return 0;
+            if (k == "enter" || k == "return") return 0x0D;
+            if (k == "esc" || k == "escape") return 0x1B;
+            if (k == "tab") return 0x09;
+            if (k == "space") return 0x20;
+            if (k == "backspace" || k == "bksp") return 0x08;
+            if (k == "del" || k == "delete") return 0x2E;
+            if (k == "up") return 0x26;
+            if (k == "down") return 0x28;
+            if (k == "left") return 0x25;
+            if (k == "right") return 0x27;
+            if (k == "home") return 0x24;
+            if (k == "end") return 0x23;
+            if (k == "pageup" || k == "pgup") return 0x21;
+            if (k == "pagedown" || k == "pgdn") return 0x22;
+            if (k.StartsWith("f") && k.Length <= 3)
+            {
+                int fn;
+                if (int.TryParse(k.Substring(1), out fn) && fn >= 1 && fn <= 12) return (ushort)(0x6F + fn);
+            }
+            if (k.Length == 1)
+            {
+                char ch = char.ToUpperInvariant(k[0]);
+                if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) return (ushort)ch;
+            }
+            return 0;
+        }
+
+        public static void ScrollWheel(int delta)
+        {
+            var inp = new INPUT[] { new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { mouseData = unchecked((uint)delta), dwFlags = MOUSEEVENTF_WHEEL } } };
+            SendInput(1, inp, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        // ---------- Direct 1ms File IPC to OverlayDaemon.ps1 ----------
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+
+        public static string RuntimeDir(string projectRoot)
+        {
+            string norm = Path.GetFullPath(projectRoot).TrimEnd('\\').ToLowerInvariant();
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(norm));
+                var sb = new StringBuilder(12);
+                for (int i = 0; i < 6; i++) sb.Append(hash[i].ToString("x2"));
+                return Path.Combine(Path.GetTempPath(), "HarnessOverlay-" + sb.ToString());
+            }
+        }
+
+        public static bool IsDaemonRunning(string projectRoot)
+        {
+            try
+            {
+                string pidFile = Path.Combine(RuntimeDir(projectRoot), "daemon.pid");
+                if (!File.Exists(pidFile)) return false;
+                int pid;
+                if (!int.TryParse(File.ReadAllText(pidFile).Trim(), out pid) || pid <= 0) return false;
+                using (var p = Process.GetProcessById(pid)) return !p.HasExited;
+            }
+            catch { return false; }
+        }
+
+        public static void FastOverlayFire(string projectRoot, Dictionary<string, object> cmd, OverlayBridge fallbackBridge)
+        {
+            try
+            {
+                if (!IsDaemonRunning(projectRoot))
+                {
+                    if (fallbackBridge != null) fallbackBridge.Call(Convert.ToString(cmd["action"]), cmd);
+                    return;
+                }
+                string dir = RuntimeDir(projectRoot);
+                Directory.CreateDirectory(dir);
+                string stem = DateTime.UtcNow.Ticks.ToString("x") + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                string cmdPath = Path.Combine(dir, stem + ".cmd.json");
+                string tmpPath = cmdPath + ".tmp";
+                string rspPath = Path.Combine(dir, stem + ".rsp.json");
+                File.WriteAllText(tmpPath, Json.Serialize(cmd), new UTF8Encoding(false));
+                File.Move(tmpPath, cmdPath);
+                ThreadPool.QueueUserWorkItem(delegate
+                {
+                    for (int i = 0; i < 40; i++)
+                    {
+                        if (File.Exists(rspPath)) { try { File.Delete(rspPath); } catch { } return; }
+                        Thread.Sleep(30);
+                    }
+                });
+            }
+            catch { }
+        }
+    }
+}

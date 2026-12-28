@@ -86,10 +86,15 @@ namespace HarnessOverlayApp
 
         public void Send(string command)
         {
+            SendPayload(new Dictionary<string, object> { { "command", command } });
+        }
+
+        public void SendPayload(Dictionary<string, object> payload)
+        {
             lock (writeGate)
             {
                 if (process == null || process.HasExited) return;
-                try { process.StandardInput.WriteLine("{\"command\":\"" + command + "\"}"); } catch { }
+                try { process.StandardInput.WriteLine(json.Serialize(payload)); } catch { }
             }
         }
 

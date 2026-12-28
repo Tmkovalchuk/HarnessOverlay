@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 # Harness Overlay - local WPF overlay host (Windows PowerShell 5.1, STA).
 # Draws click-through, non-activating, topmost teaching captions and arrows.
 param()
@@ -171,6 +171,15 @@ $script:Canvas = $null
 $script:Application = $null
 $script:ActionWindow = $null
 $script:ActionState = $null
+$script:AmbientLayer = $null
+$script:AmbientActive = $false
+$script:AmbientMode = 'idle'
+$script:CursorLayer = $null
+$script:CursorVisible = $false
+$script:CursorX = 0.0
+$script:CursorY = 0.0
+$script:CursorPosInitialized = $false
+$script:CursorTag = $null
 
 function Get-Brush([string]$Hex) {
     $brush = [System.Windows.Media.BrushConverter]::new().ConvertFromString($Hex)
@@ -204,11 +213,246 @@ function Remove-HintLayer([string]$Id) {
     if ($null -ne $script:ActionState -and $script:ActionState.Id -eq $Id) { Close-ActionWindow }
 }
 
+function Update-OverlayWindowVisibility {
+    if ($null -eq $script:Window) { return }
+    $shouldShow = ($script:Hints.Count -gt 0) -or $script:AmbientActive -or $script:CursorVisible
+    if ($shouldShow) {
+        if (-not $script:Window.IsVisible) { $script:Window.Show() }
+        $script:Window.Topmost = $true
+    } elseif ($script:Window.IsVisible) {
+        $script:Window.Hide()
+    }
+}
+
+function Hide-AiCursor {
+    if ($null -ne $script:CursorLayer -and $null -ne $script:Canvas) {
+        [void]$script:Canvas.Children.Remove($script:CursorLayer)
+    }
+    $script:CursorLayer = $null
+    $script:CursorTag = $null
+    $script:CursorVisible = $false
+}
+
+function Set-AmbientGlow($Cmd) {
+    $active = $false
+    if (Has-Value $Cmd 'active') { $active = [bool]$Cmd.active }
+    $mode = 'listening'
+    if (Has-Value $Cmd 'mode') { $mode = ([string]$Cmd.mode).Trim().ToLowerInvariant() }
+    if ($mode -notin @('listening', 'thinking', 'acting', 'idle')) { $mode = 'listening' }
+
+    if ($null -ne $script:AmbientLayer -and $null -ne $script:Canvas) {
+        [void]$script:Canvas.Children.Remove($script:AmbientLayer)
+    }
+    $script:AmbientLayer = $null
+    $script:AmbientActive = $active
+    $script:AmbientMode = $(if ($active) { $mode } else { 'idle' })
+
+    if ($active) {
+        $scale = $script:DpiScale
+        $w = $script:VirtualWidth * $scale
+        $h = $script:VirtualHeight * $scale
+        $strokeHex = '#CC38BDF8'
+        $glowHex = '#FF38BDF8'
+        $innerHex = '#2238BDF8'
+        if ($mode -eq 'thinking') {
+            $strokeHex = '#CC818CF8'; $glowHex = '#FF818CF8'; $innerHex = '#22818CF8'
+        } elseif ($mode -eq 'acting') {
+            $strokeHex = '#CC34D399'; $glowHex = '#FF34D399'; $innerHex = '#2234D399'
+        }
+
+        $layer = [System.Windows.Controls.Canvas]::new()
+        $layer.Width = $w; $layer.Height = $h; $layer.IsHitTestVisible = $false
+        [System.Windows.Controls.Panel]::SetZIndex($layer, 10)
+
+        # Soft outer screen-edge aura + crisp luminous hairline, like Skydive active screen sharing.
+        $outer = [System.Windows.Shapes.Rectangle]::new()
+        $outer.Width = [math]::Max(10, $w - 4 * $scale)
+        $outer.Height = [math]::Max(10, $h - 4 * $scale)
+        $outer.RadiusX = 14 * $scale; $outer.RadiusY = 14 * $scale
+        $outer.Fill = [System.Windows.Media.Brushes]::Transparent
+        $outer.Stroke = Get-Brush $innerHex
+        $outer.StrokeThickness = 14 * $scale
+        $outer.IsHitTestVisible = $false
+        [System.Windows.Controls.Canvas]::SetLeft($outer, 2 * $scale)
+        [System.Windows.Controls.Canvas]::SetTop($outer, 2 * $scale)
+        [void]$layer.Children.Add($outer)
+
+        $rim = [System.Windows.Shapes.Rectangle]::new()
+        $rim.Width = [math]::Max(10, $w - 3 * $scale)
+        $rim.Height = [math]::Max(10, $h - 3 * $scale)
+        $rim.RadiusX = 12 * $scale; $rim.RadiusY = 12 * $scale
+        $rim.Fill = [System.Windows.Media.Brushes]::Transparent
+        $rim.Stroke = Get-Brush $strokeHex
+        $rim.StrokeThickness = 3.2 * $scale
+        $rim.IsHitTestVisible = $false
+        $eff = [System.Windows.Media.Effects.DropShadowEffect]::new()
+        $eff.BlurRadius = 22 * $scale; $eff.ShadowDepth = 0; $eff.Direction = 0
+        $eff.Color = [System.Windows.Media.ColorConverter]::ConvertFromString($glowHex)
+        $eff.Opacity = 0.85
+        $rim.Effect = $eff
+        [System.Windows.Controls.Canvas]::SetLeft($rim, 1.5 * $scale)
+        [System.Windows.Controls.Canvas]::SetTop($rim, 1.5 * $scale)
+        [void]$layer.Children.Add($rim)
+
+        $pulse = [System.Windows.Media.Animation.DoubleAnimation]::new(0.42, 0.92, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(1300)))
+        $pulse.AutoReverse = $true
+        $pulse.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
+        $layer.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $pulse)
+
+        $script:AmbientLayer = $layer
+        [void]$script:Canvas.Children.Add($layer)
+    }
+    Update-OverlayWindowVisibility
+    Write-DaemonLog ("ambient active={0} mode={1}" -f $script:AmbientActive, $script:AmbientMode)
+    return @{ ok = $true; action = 'ambient'; active = $script:AmbientActive; mode = $script:AmbientMode }
+}
+
+function Set-AiCursor($Cmd) {
+    $visible = $true
+    if (Has-Value $Cmd 'visible') { $visible = [bool]$Cmd.visible }
+    if (-not $visible) {
+        Hide-AiCursor
+        Update-OverlayWindowVisibility
+        Write-DaemonLog 'cursor visible=False'
+        return @{ ok = $true; action = 'cursor'; visible = $false }
+    }
+    $tx = Get-Number $Cmd 'x' ($script:VirtualLeft + $script:VirtualWidth / 2.0) -100000 100000
+    $ty = Get-Number $Cmd 'y' ($script:VirtualTop + $script:VirtualHeight / 2.0) -100000 100000
+    $tagText = 'Sky'
+    if (Has-Value $Cmd 'label') {
+        $rawTag = ([string]$Cmd.label).Trim()
+        if ($rawTag.Length -gt 0) { $tagText = $rawTag.Substring(0, [math]::Min(28, $rawTag.Length)) }
+    }
+    $ripple = $false
+    if (Has-Value $Cmd 'ripple') { $ripple = [bool]$Cmd.ripple }
+    $colorMode = 'guide'
+    if (Has-Value $Cmd 'mode') { $colorMode = ([string]$Cmd.mode).Trim().ToLowerInvariant() }
+
+    $scale = $script:DpiScale
+    $accentHex = $(if ($colorMode -eq 'act') { '#FF34D399' } else { '#FF38BDF8' })
+    $badgeBgHex = $(if ($colorMode -eq 'act') { '#EB064E3B' } else { '#EB0C1A2E' })
+
+    if ($null -eq $script:CursorLayer) {
+        $holder = [System.Windows.Controls.Canvas]::new()
+        $holder.IsHitTestVisible = $false
+        [System.Windows.Controls.Panel]::SetZIndex($holder, 900)
+
+        # Vector AI pointer cursor (tip at 0,0)
+        $ptrGeo = [System.Windows.Media.StreamGeometry]::new()
+        $pc = $ptrGeo.Open()
+        $pc.BeginFigure([System.Windows.Point]::new(0, 0), $true, $true)
+        $pc.LineTo([System.Windows.Point]::new(0, 24 * $scale), $true, $true)
+        $pc.LineTo([System.Windows.Point]::new(6.8 * $scale, 18.2 * $scale), $true, $true)
+        $pc.LineTo([System.Windows.Point]::new(11.6 * $scale, 27.5 * $scale), $true, $true)
+        $pc.LineTo([System.Windows.Point]::new(15.2 * $scale, 25.6 * $scale), $true, $true)
+        $pc.LineTo([System.Windows.Point]::new(10.5 * $scale, 16.5 * $scale), $true, $true)
+        $pc.LineTo([System.Windows.Point]::new(18.5 * $scale, 16.2 * $scale), $true, $true)
+        $pc.Close()
+        $ptrGeo.Freeze()
+
+        $ptr = [System.Windows.Shapes.Path]::new()
+        $ptr.Data = $ptrGeo
+        $ptr.Fill = Get-Brush '#FFFFFFFF'
+        $ptr.Stroke = Get-Brush $accentHex
+        $ptr.StrokeThickness = 2.0 * $scale
+        $ptr.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+        $ptr.IsHitTestVisible = $false
+        $ptrGlow = [System.Windows.Media.Effects.DropShadowEffect]::new()
+        $ptrGlow.BlurRadius = 12 * $scale; $ptrGlow.ShadowDepth = 1; $ptrGlow.Opacity = 0.85
+        $ptrGlow.Color = [System.Windows.Media.ColorConverter]::ConvertFromString($accentHex)
+        $ptr.Effect = $ptrGlow
+        [void]$holder.Children.Add($ptr)
+
+        $badge = [System.Windows.Controls.Border]::new()
+        $badge.CornerRadius = [System.Windows.CornerRadius]::new(9 * $scale)
+        $badge.Padding = [System.Windows.Thickness]::new(9 * $scale, 3 * $scale, 9 * $scale, 4 * $scale)
+        $badge.Background = Get-Brush $badgeBgHex
+        $badge.BorderBrush = Get-Brush $accentHex
+        $badge.BorderThickness = [System.Windows.Thickness]::new(1.2)
+        $badge.IsHitTestVisible = $false
+        $tb = [System.Windows.Controls.TextBlock]::new()
+        $tb.Text = $tagText
+        $tb.Foreground = Get-Brush '#FFF8FAFC'
+        $tb.FontFamily = [System.Windows.Media.FontFamily]::new('Segoe UI')
+        $tb.FontSize = 12.5 * $scale
+        $tb.FontWeight = [System.Windows.FontWeights]::SemiBold
+        $badge.Child = $tb
+        [System.Windows.Controls.Canvas]::SetLeft($badge, 18 * $scale)
+        [System.Windows.Controls.Canvas]::SetTop($badge, 18 * $scale)
+        [void]$holder.Children.Add($badge)
+
+        $script:CursorLayer = $holder
+        $script:CursorTag = $tb
+        [void]$script:Canvas.Children.Add($holder)
+    } else {
+        if ($null -ne $script:CursorTag) { $script:CursorTag.Text = $tagText }
+    }
+
+    $destX = Convert-X $tx
+    $destY = Convert-Y $ty
+    if (-not $script:CursorPosInitialized) {
+        [System.Windows.Controls.Canvas]::SetLeft($script:CursorLayer, $destX)
+        [System.Windows.Controls.Canvas]::SetTop($script:CursorLayer, $destY)
+        $script:CursorPosInitialized = $true
+    } else {
+        $fromX = Convert-X $script:CursorX
+        $fromY = Convert-Y $script:CursorY
+        $ease = [System.Windows.Media.Animation.CubicEase]::new()
+        $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+        $dur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(320))
+        $ax = [System.Windows.Media.Animation.DoubleAnimation]::new($fromX, $destX, $dur)
+        $ax.EasingFunction = $ease
+        $ay = [System.Windows.Media.Animation.DoubleAnimation]::new($fromY, $destY, $dur)
+        $ay.EasingFunction = $ease
+        $script:CursorLayer.BeginAnimation([System.Windows.Controls.Canvas]::LeftProperty, $ax)
+        $script:CursorLayer.BeginAnimation([System.Windows.Controls.Canvas]::TopProperty, $ay)
+    }
+    $script:CursorX = $tx; $script:CursorY = $ty; $script:CursorVisible = $true
+
+    if ($ripple) {
+        $ring = [System.Windows.Shapes.Ellipse]::new()
+        $ring.Width = 14 * $scale; $ring.Height = 14 * $scale
+        $ring.Fill = [System.Windows.Media.Brushes]::Transparent
+        $ring.Stroke = Get-Brush $accentHex
+        $ring.StrokeThickness = 3.0 * $scale
+        $ring.IsHitTestVisible = $false
+        $ring.RenderTransformOrigin = [System.Windows.Point]::new(0.5, 0.5)
+        $st = [System.Windows.Media.ScaleTransform]::new(1.0, 1.0)
+        $ring.RenderTransform = $st
+        [System.Windows.Controls.Canvas]::SetLeft($ring, $destX - 7 * $scale)
+        [System.Windows.Controls.Canvas]::SetTop($ring, $destY - 7 * $scale)
+        [System.Windows.Controls.Panel]::SetZIndex($ring, 880)
+        [void]$script:Canvas.Children.Add($ring)
+
+        $rdur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(650))
+        $sAnim = [System.Windows.Media.Animation.DoubleAnimation]::new(1.0, 4.2, $rdur)
+        $oAnim = [System.Windows.Media.Animation.DoubleAnimation]::new(0.95, 0.0, $rdur)
+        $canvasRef = $script:Canvas
+        $ringRef = $ring
+        $oAnim.Add_Completed({ try { [void]$canvasRef.Children.Remove($ringRef) } catch { } })
+        $st.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $sAnim)
+        $st.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $sAnim)
+        $ring.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $oAnim)
+    }
+
+    Update-OverlayWindowVisibility
+    Write-DaemonLog ("cursor visible=True x={0} y={1} ripple={2}" -f [int]$tx, [int]$ty, $ripple)
+    return @{ ok = $true; action = 'cursor'; visible = $true; x = [int][math]::Round($tx); y = [int][math]::Round($ty) }
+}
+
 function Clear-Hints {
     $ids = @($script:Hints.Keys)
     foreach ($hintId in $ids) { Remove-HintLayer ([string]$hintId) }
     Close-ActionWindow
-    if ($null -ne $script:Window -and $script:Window.IsVisible) { $script:Window.Hide() }
+    Hide-AiCursor
+    Update-OverlayWindowVisibility
+}
+
+function New-Dash([double]$Len) {
+    $dc = [System.Windows.Media.DoubleCollection]::new()
+    [void]$dc.Add($Len)
+    [void]$dc.Add($Len)
+    return ,$dc
 }
 
 function New-ArrowGeometry([double]$X1, [double]$Y1, [double]$X2, [double]$Y2) {
@@ -218,74 +462,123 @@ function New-ArrowGeometry([double]$X1, [double]$Y1, [double]$X2, [double]$Y2) {
     if ($length -lt 18) { throw 'Arrow is too short; move the card or arrow target farther apart.' }
     $ux = $dx / $length
     $uy = $dy / $length
-    $headLength = [math]::Min(18.0, $length * 0.42)
-    $headHalf = $headLength * 0.52
-    $baseX = $X2 - $ux * $headLength
-    $baseY = $Y2 - $uy * $headLength
     $perpX = -$uy
     $perpY = $ux
-    $tip = [System.Windows.Point]::new((Convert-X $X2), (Convert-Y $Y2))
-    $baseLeft = [System.Windows.Point]::new((Convert-X ($baseX + $perpX * $headHalf)), (Convert-Y ($baseY + $perpY * $headHalf)))
-    $baseRight = [System.Windows.Point]::new((Convert-X ($baseX - $perpX * $headHalf)), (Convert-Y ($baseY - $perpY * $headHalf)))
-    $start = [System.Windows.Point]::new((Convert-X $X1), (Convert-Y $Y1))
-    $base = [System.Windows.Point]::new((Convert-X $baseX), (Convert-Y $baseY))
+    $scale = $script:DpiScale
 
-    $haloGeo = [System.Windows.Media.StreamGeometry]::new()
-    $hc = $haloGeo.Open()
-    # The halo follows the shaft only. The coloured head is drawn on top, so its point—not a
-    # rounded dark outline—ends exactly at the requested target coordinates.
-    $hc.BeginFigure($start, $false, $false)
-    $hc.LineTo($base, $true, $true)
-    $hc.Close()
-    $haloGeo.Freeze()
+    # Graceful hand-drawn curve: bow slightly perpendicular to the shaft (organic pencil sweep)
+    $curveMag = [math]::Min(36.0, [math]::Max(10.0, $length * 0.16))
+    # Prefer bowing slightly upward when mostly horizontal for a natural wrist arc
+    if ($perpY -gt 0) { $bowSign = -1.0 } else { $bowSign = 1.0 }
+    $ctrlX = ($X1 + $X2) / 2.0 + $perpX * $curveMag * $bowSign
+    $ctrlY = ($Y1 + $Y2) / 2.0 + $perpY * $curveMag * $bowSign
+
+    # Tangent at the tip (t = 1 on quadratic Bezier: P2 - P1)
+    $tdx = $X2 - $ctrlX
+    $tdy = $Y2 - $ctrlY
+    $tlen = [math]::Sqrt($tdx * $tdx + $tdy * $tdy)
+    if ($tlen -lt 0.001) { $tux = $ux; $tuy = $uy } else { $tux = $tdx / $tlen; $tuy = $tdy / $tlen }
+    $tpx = -$tuy; $tpy = $tux
+
+    $headLength = [math]::Min(22.0, $length * 0.40)
+    $headSpread = $headLength * 0.56
+    $tip = [System.Windows.Point]::new((Convert-X $X2), (Convert-Y $Y2))
+    $start = [System.Windows.Point]::new((Convert-X $X1), (Convert-Y $Y1))
+    $ctrl = [System.Windows.Point]::new((Convert-X $ctrlX), (Convert-Y $ctrlY))
+
+    # Hand-drawn open chevron wings (slight organic asymmetry like a real pencil stroke)
+    $wingL = [System.Windows.Point]::new((Convert-X ($X2 - $tux * $headLength + $tpx * $headSpread)), (Convert-Y ($Y2 - $tuy * $headLength + $tpy * $headSpread)))
+    $wingR = [System.Windows.Point]::new((Convert-X ($X2 - $tux * ($headLength * 0.94) - $tpx * ($headSpread * 0.96))), (Convert-Y ($Y2 - $tuy * ($headLength * 0.94) - $tpy * ($headSpread * 0.96))))
+    $wingLCtrl = [System.Windows.Point]::new((Convert-X ($X2 - $tux * ($headLength * 0.48) + $tpx * ($headSpread * 0.38))), (Convert-Y ($Y2 - $tuy * ($headLength * 0.48) + $tpy * ($headSpread * 0.38))))
+    $wingRCtrl = [System.Windows.Point]::new((Convert-X ($X2 - $tux * ($headLength * 0.46) - $tpx * ($headSpread * 0.34))), (Convert-Y ($Y2 - $tuy * ($headLength * 0.46) - $tpy * ($headSpread * 0.34))))
 
     $shaftGeo = [System.Windows.Media.StreamGeometry]::new()
     $sc = $shaftGeo.Open()
     $sc.BeginFigure($start, $false, $false)
-    $sc.LineTo($base, $true, $true)
+    $sc.QuadraticBezierTo($ctrl, $tip, $true, $true)
     $sc.Close()
     $shaftGeo.Freeze()
 
     $headGeo = [System.Windows.Media.StreamGeometry]::new()
-    $tc = $headGeo.Open()
-    $tc.BeginFigure($tip, $true, $true)
-    $tc.LineTo($baseLeft, $true, $true)
-    $tc.LineTo($baseRight, $true, $true)
-    $tc.Close()
+    $hc = $headGeo.Open()
+    $hc.BeginFigure($wingL, $false, $false)
+    $hc.QuadraticBezierTo($wingLCtrl, $tip, $true, $true)
+    $hc.QuadraticBezierTo($wingRCtrl, $wingR, $true, $true)
+    $hc.Close()
     $headGeo.Freeze()
 
-    $scale = $script:DpiScale
+    # Dash units in WPF are multiples of StrokeThickness; animate StrokeDashOffset to draw the pencil stroke live!
+    $approxDipLen = ($length * 1.15) * $scale
+    $shaftThick = 4.2 * $scale
+    $haloThick = 9.2 * $scale
+    $dashUnits = [math]::Max(12.0, ($approxDipLen / $shaftThick) + 4.0)
+    $haloDashUnits = [math]::Max(8.0, ($approxDipLen / $haloThick) + 4.0)
+    $headDashUnits = [math]::Max(10.0, (($headLength * 2.5 * $scale) / $shaftThick) + 4.0)
+
+    $ease = [System.Windows.Media.Animation.CubicEase]::new()
+    $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+    $drawDur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(320))
+    $headDur = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(180))
+
     $halo = [System.Windows.Shapes.Path]::new()
-    $halo.Data = $haloGeo
-    $halo.Stroke = Get-Brush '#E60B1220'
-    $halo.StrokeThickness = 10.5 * $scale
+    $halo.Data = $shaftGeo
+    $halo.Stroke = Get-Brush '#D80B1220'
+    $halo.StrokeThickness = $haloThick
     $halo.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
     $halo.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    $halo.StrokeDashArray = New-Dash $haloDashUnits
+    $halo.StrokeDashOffset = $haloDashUnits
     $halo.IsHitTestVisible = $false
+    $ha = [System.Windows.Media.Animation.DoubleAnimation]::new($haloDashUnits, 0.0, $drawDur)
+    $ha.EasingFunction = $ease
+    $halo.BeginAnimation([System.Windows.Shapes.Shape]::StrokeDashOffsetProperty, $ha)
 
     $shaft = [System.Windows.Shapes.Path]::new()
     $shaft.Data = $shaftGeo
-    $shaft.Stroke = Get-Brush '#FFFFD166'
-    $shaft.StrokeThickness = 4.4 * $scale
+    $shaft.Stroke = Get-Brush '#FFFFD769'
+    $shaft.StrokeThickness = $shaftThick
     $shaft.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
     $shaft.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    $shaft.StrokeDashArray = New-Dash $dashUnits
+    $shaft.StrokeDashOffset = $dashUnits
     $shaft.IsHitTestVisible = $false
+    $sglow = [System.Windows.Media.Effects.DropShadowEffect]::new()
+    $sglow.BlurRadius = 10 * $scale; $sglow.ShadowDepth = 0; $sglow.Opacity = 0.72
+    $sglow.Color = [System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFC857')
+    $shaft.Effect = $sglow
+    $sa = [System.Windows.Media.Animation.DoubleAnimation]::new($dashUnits, 0.0, $drawDur)
+    $sa.EasingFunction = $ease
+    $shaft.BeginAnimation([System.Windows.Shapes.Shape]::StrokeDashOffsetProperty, $sa)
 
-    # Outline and fill are separate layers: a WPF stroke is painted over its fill and would
-    # otherwise hide the golden point behind a dark border.
     $outline = [System.Windows.Shapes.Path]::new()
     $outline.Data = $headGeo
-    $outline.Fill = Get-Brush '#E60B1220'
-    $outline.Stroke = Get-Brush '#E60B1220'
-    $outline.StrokeThickness = 2.6 * $scale
+    $outline.Stroke = Get-Brush '#D80B1220'
+    $outline.StrokeThickness = 8.4 * $scale
+    $outline.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $outline.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
     $outline.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $outline.StrokeDashArray = New-Dash $headDashUnits
+    $outline.StrokeDashOffset = $headDashUnits
     $outline.IsHitTestVisible = $false
+    $oa = [System.Windows.Media.Animation.DoubleAnimation]::new($headDashUnits, 0.0, $headDur)
+    $oa.BeginTime = [TimeSpan]::FromMilliseconds(220)
+    $oa.EasingFunction = $ease
+    $outline.BeginAnimation([System.Windows.Shapes.Shape]::StrokeDashOffsetProperty, $oa)
 
     $head = [System.Windows.Shapes.Path]::new()
     $head.Data = $headGeo
-    $head.Fill = Get-Brush '#FFFFD166'
-    $head.StrokeThickness = 0
+    $head.Stroke = Get-Brush '#FFFFDF7E'
+    $head.StrokeThickness = $shaftThick
+    $head.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $head.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    $head.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $head.StrokeDashArray = New-Dash $headDashUnits
+    $head.StrokeDashOffset = $headDashUnits
     $head.IsHitTestVisible = $false
+    $hda = [System.Windows.Media.Animation.DoubleAnimation]::new($headDashUnits, 0.0, $headDur)
+    $hda.BeginTime = [TimeSpan]::FromMilliseconds(220)
+    $hda.EasingFunction = $ease
+    $head.BeginAnimation([System.Windows.Shapes.Shape]::StrokeDashOffsetProperty, $hda)
 
     return @{ Halo = $halo; Shaft = $shaft; Outline = $outline; Head = $head }
 }
@@ -305,88 +598,139 @@ function Get-TargetFrame([double]$RectX, [double]$RectY, [double]$RectW, [double
     return @{ Left = $left; Top = $top; Right = $right; Bottom = $bottom }
 }
 
+function New-SketchLoopGeometry([double]$L, [double]$T, [double]$W, [double]$H, [double]$Jitter) {
+    # Hand-drawn organic pencil loop around a UI button with natural curved sides and slight end overlap.
+    $r = $L + $W; $b = $T + $H
+    $cx = $L + $W * 0.5; $cy = $T + $H * 0.5
+    $bw = [math]::Min(10.0, [math]::Max(2.2, $W * 0.045))
+    $bh = [math]::Min(10.0, [math]::Max(2.2, $H * 0.09))
+    $j = $Jitter
+
+    $geo = [System.Windows.Media.StreamGeometry]::new()
+    $ctx = $geo.Open()
+    # Start near top-left with slight natural hand entry
+    $p0 = [System.Windows.Point]::new($L + $W * 0.14 - $j, $T - 1.5 * $j)
+    $ctx.BeginFigure($p0, $false, $false)
+    # Top sweep -> top-right corner
+    $ctx.BezierTo(
+        [System.Windows.Point]::new($cx - $W * 0.10, $T - $bh * 0.55 - $j),
+        [System.Windows.Point]::new($r - $W * 0.04, $T - $bh * 0.35 + $j),
+        [System.Windows.Point]::new($r + $bw * 0.35, $T + $H * 0.18), $true, $true)
+    # Right sweep -> bottom-right corner
+    $ctx.BezierTo(
+        [System.Windows.Point]::new($r + $bw * 0.65 + $j, $cy + $H * 0.06),
+        [System.Windows.Point]::new($r + $bw * 0.25, $b + $bh * 0.35),
+        [System.Windows.Point]::new($r - $W * 0.16, $b + $bh * 0.30 + $j), $true, $true)
+    # Bottom sweep -> bottom-left corner
+    $ctx.BezierTo(
+        [System.Windows.Point]::new($cx + $W * 0.08, $b + $bh * 0.55),
+        [System.Windows.Point]::new($L + $W * 0.04, $b + $bh * 0.30 - $j),
+        [System.Windows.Point]::new($L - $bw * 0.40, $b - $H * 0.18), $true, $true)
+    # Left sweep -> back past start with hand-sketched overshoot!
+    $ctx.BezierTo(
+        [System.Windows.Point]::new($L - $bw * 0.65 - $j, $cy - $H * 0.08),
+        [System.Windows.Point]::new($L - $bw * 0.15, $T - $bh * 0.45 + $j),
+        [System.Windows.Point]::new($L + $W * 0.28 + $j, $T + 1.8 * $j), $true, $true)
+    $ctx.Close()
+    $geo.Freeze()
+    return $geo
+}
+
 function New-TargetHighlight([double]$RectX, [double]$RectY, [double]$RectW, [double]$RectH) {
-    # Shapes are layered like a lit interface token: a faint warm wash, a soft breathing
-    # aura, a dark contrast rim and a crisp golden outline. Strokes are centred on the frame.
-    # The arrow is added later by the caller, on top of the outline.
+    # Hand-drawn glowing pencil circle/loop around the button, animated stroke-by-stroke like Skydive!
     $visual = [System.Windows.Controls.Canvas]::new()
     $visual.IsHitTestVisible = $false
     $scale = $script:DpiScale
     $frame = Get-TargetFrame $RectX $RectY $RectW $RectH
-    $frameW = $frame.Right - $frame.Left
-    $frameH = $frame.Bottom - $frame.Top
-    $radius = [math]::Min(12.0, [math]::Min($frameW, $frameH) * 0.34) * $scale
+    $frameW = ($frame.Right - $frame.Left) * $scale
+    $frameH = ($frame.Bottom - $frame.Top) * $scale
     $left = Convert-X $frame.Left
     $top = Convert-Y $frame.Top
+    $radius = [math]::Min(14.0 * $scale, [math]::Min($frameW, $frameH) * 0.38)
 
+    # 1. Soft warm tint inside the circled button
     $wash = [System.Windows.Shapes.Rectangle]::new()
-    $wash.Width = $frameW * $scale
-    $wash.Height = $frameH * $scale
-    $wash.RadiusX = $radius
-    $wash.RadiusY = $radius
-    $wash.Fill = Get-Brush '#14FFD166'
+    $wash.Width = $frameW; $wash.Height = $frameH
+    $wash.RadiusX = $radius; $wash.RadiusY = $radius
+    $wash.Fill = Get-Brush '#16FFD769'
     $wash.StrokeThickness = 0
     $wash.IsHitTestVisible = $false
     [System.Windows.Controls.Canvas]::SetLeft($wash, $left)
     [System.Windows.Controls.Canvas]::SetTop($wash, $top)
     [void]$visual.Children.Add($wash)
 
-    $aura = [System.Windows.Shapes.Rectangle]::new()
-    $aura.Width = $frameW * $scale
-    $aura.Height = $frameH * $scale
-    $aura.RadiusX = $radius
-    $aura.RadiusY = $radius
-    $aura.Fill = [System.Windows.Media.Brushes]::Transparent
-    $aura.Stroke = Get-Brush '#CCFFE38F'
-    $aura.StrokeThickness = 3.0 * $scale
-    $aura.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
-    $aura.Opacity = 0.78
-    $aura.IsHitTestVisible = $false
-    $glow = [System.Windows.Media.Effects.DropShadowEffect]::new()
-    $glow.BlurRadius = 18 * $scale
-    $glow.ShadowDepth = 0
-    $glow.Direction = 0
-    $glow.Color = [System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFC857')
-    $glow.Opacity = 0.96
-    $glow.RenderingBias = [System.Windows.Media.Effects.RenderingBias]::Quality
-    $aura.Effect = $glow
-    [System.Windows.Controls.Canvas]::SetLeft($aura, $left)
-    [System.Windows.Controls.Canvas]::SetTop($aura, $top)
-    [void]$visual.Children.Add($aura)
+    $loop1 = New-SketchLoopGeometry $left $top $frameW $frameH (1.6 * $scale)
+    $loop2 = New-SketchLoopGeometry ($left - 1.2 * $scale) ($top + 1.0 * $scale) ($frameW + 2.4 * $scale) ($frameH - 1.6 * $scale) (-1.8 * $scale)
 
-    $backing = [System.Windows.Shapes.Rectangle]::new()
-    $backing.Width = $frameW * $scale
-    $backing.Height = $frameH * $scale
-    $backing.RadiusX = $radius
-    $backing.RadiusY = $radius
-    $backing.Fill = [System.Windows.Media.Brushes]::Transparent
-    $backing.Stroke = Get-Brush '#E60B1220'
-    $backing.StrokeThickness = 5.2 * $scale
-    $backing.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $perim = 2.0 * ($frameW + $frameH) * 1.25
+    $thickMain = 3.6 * $scale
+    $thickBack = 7.4 * $scale
+    $thickSecond = 2.1 * $scale
+    $dashMain = [math]::Max(16.0, ($perim / $thickMain) + 6.0)
+    $dashBack = [math]::Max(12.0, ($perim / $thickBack) + 6.0)
+    $dashSecond = [math]::Max(20.0, ($perim / $thickSecond) + 6.0)
+
+    $ease = [System.Windows.Media.Animation.CubicEase]::new()
+    $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+    $dur1 = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(440))
+    $dur2 = [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(380))
+
+    # 2. Dark contrast sketch backing so the pencil line pops on light & dark apps
+    $backing = [System.Windows.Shapes.Path]::new()
+    $backing.Data = $loop1
+    $backing.Stroke = Get-Brush '#CC0B1220'
+    $backing.StrokeThickness = $thickBack
+    $backing.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $backing.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    $backing.StrokeDashArray = New-Dash $dashBack
+    $backing.StrokeDashOffset = $dashBack
     $backing.IsHitTestVisible = $false
-    [System.Windows.Controls.Canvas]::SetLeft($backing, $left)
-    [System.Windows.Controls.Canvas]::SetTop($backing, $top)
+    $ba = [System.Windows.Media.Animation.DoubleAnimation]::new($dashBack, 0.0, $dur1)
+    $ba.EasingFunction = $ease
+    $backing.BeginAnimation([System.Windows.Shapes.Shape]::StrokeDashOffsetProperty, $ba)
     [void]$visual.Children.Add($backing)
 
-    $rim = [System.Windows.Shapes.Rectangle]::new()
-    $rim.Width = $frameW * $scale
-    $rim.Height = $frameH * $scale
-    $rim.RadiusX = $radius
-    $rim.RadiusY = $radius
-    $rim.Fill = [System.Windows.Media.Brushes]::Transparent
+    # 3. Primary luminous hand-drawn pencil loop
+    $rim = [System.Windows.Shapes.Path]::new()
+    $rim.Data = $loop1
     $rim.Stroke = Get-Brush '#FFFFD769'
-    $rim.StrokeThickness = 3.0 * $scale
-    $rim.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $rim.StrokeThickness = $thickMain
+    $rim.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $rim.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    $rim.StrokeDashArray = New-Dash $dashMain
+    $rim.StrokeDashOffset = $dashMain
     $rim.IsHitTestVisible = $false
-    [System.Windows.Controls.Canvas]::SetLeft($rim, $left)
-    [System.Windows.Controls.Canvas]::SetTop($rim, $top)
+    $glow = [System.Windows.Media.Effects.DropShadowEffect]::new()
+    $glow.BlurRadius = 15 * $scale; $glow.ShadowDepth = 0; $glow.Direction = 0
+    $glow.Color = [System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFC857')
+    $glow.Opacity = 0.90
+    $rim.Effect = $glow
+    $ra = [System.Windows.Media.Animation.DoubleAnimation]::new($dashMain, 0.0, $dur1)
+    $ra.EasingFunction = $ease
+    $rim.BeginAnimation([System.Windows.Shapes.Shape]::StrokeDashOffsetProperty, $ra)
     [void]$visual.Children.Add($rim)
 
-    # Only the halo breathes; the gold contour stays perfectly steady around the control.
-    $breath = [System.Windows.Media.Animation.DoubleAnimation]::new(0.42, 0.94, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(1100)))
+    # 4. Second delicate pencil over-stroke (sketched 130ms later for authentic hand-drawn feel)
+    $sketch2 = [System.Windows.Shapes.Path]::new()
+    $sketch2.Data = $loop2
+    $sketch2.Stroke = Get-Brush '#B8FFE8A3'
+    $sketch2.StrokeThickness = $thickSecond
+    $sketch2.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $sketch2.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    $sketch2.StrokeDashArray = New-Dash $dashSecond
+    $sketch2.StrokeDashOffset = $dashSecond
+    $sketch2.IsHitTestVisible = $false
+    $s2a = [System.Windows.Media.Animation.DoubleAnimation]::new($dashSecond, 0.0, $dur2)
+    $s2a.BeginTime = [TimeSpan]::FromMilliseconds(130)
+    $s2a.EasingFunction = $ease
+    $sketch2.BeginAnimation([System.Windows.Shapes.Shape]::StrokeDashOffsetProperty, $s2a)
+    [void]$visual.Children.Add($sketch2)
+
+    # Subtle living glow pulse on the second pass
+    $breath = [System.Windows.Media.Animation.DoubleAnimation]::new(0.45, 0.92, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(1200)))
     $breath.AutoReverse = $true
     $breath.RepeatBehavior = [System.Windows.Media.Animation.RepeatBehavior]::Forever
-    $aura.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $breath)
+    $sketch2.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $breath)
     return $visual
 }
 
@@ -679,17 +1023,22 @@ function Show-Hint($Cmd) {
 
     $card = [System.Windows.Controls.Border]::new()
     $card.Width = $widthDip
-    $card.CornerRadius = [System.Windows.CornerRadius]::new(15)
-    $card.Padding = [System.Windows.Thickness]::new(19, 15, 21, 16)
-    $card.Background = Get-Brush '#F21A2433'
-    $card.BorderBrush = Get-Brush '#FF63D8FF'
-    $card.BorderThickness = [System.Windows.Thickness]::new(1.4)
+    $card.CornerRadius = [System.Windows.CornerRadius]::new(18)
+    $card.Padding = [System.Windows.Thickness]::new(20, 16, 22, 17)
+    $cardBg = [System.Windows.Media.LinearGradientBrush]::new()
+    $cardBg.StartPoint = [System.Windows.Point]::new(0, 0)
+    $cardBg.EndPoint = [System.Windows.Point]::new(0, 1)
+    [void]$cardBg.GradientStops.Add([System.Windows.Media.GradientStop]::new([System.Windows.Media.ColorConverter]::ConvertFromString('#F4151E30'), 0.0))
+    [void]$cardBg.GradientStops.Add([System.Windows.Media.GradientStop]::new([System.Windows.Media.ColorConverter]::ConvertFromString('#F50B111E'), 1.0))
+    $card.Background = $cardBg
+    $card.BorderBrush = Get-Brush '#807DD3FC'
+    $card.BorderThickness = [System.Windows.Thickness]::new(1.25)
     $card.SnapsToDevicePixels = $true
     $shadow = [System.Windows.Media.Effects.DropShadowEffect]::new()
-    $shadow.BlurRadius = 24
-    $shadow.ShadowDepth = 5
+    $shadow.BlurRadius = 32
+    $shadow.ShadowDepth = 8
     $shadow.Direction = 270
-    $shadow.Opacity = 0.55
+    $shadow.Opacity = 0.62
     $shadow.Color = [System.Windows.Media.Colors]::Black
     $card.Effect = $shadow
 
@@ -702,9 +1051,14 @@ function Show-Hint($Cmd) {
     [void]$grid.ColumnDefinitions.Add($colText)
 
     $rail = [System.Windows.Controls.Border]::new()
-    $rail.Background = Get-Brush '#FFFFD166'
+    $railBg = [System.Windows.Media.LinearGradientBrush]::new()
+    $railBg.StartPoint = [System.Windows.Point]::new(0, 0)
+    $railBg.EndPoint = [System.Windows.Point]::new(0, 1)
+    [void]$railBg.GradientStops.Add([System.Windows.Media.GradientStop]::new([System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFE082'), 0.0))
+    [void]$railBg.GradientStops.Add([System.Windows.Media.GradientStop]::new([System.Windows.Media.ColorConverter]::ConvertFromString('#FFFFB74D'), 1.0))
+    $rail.Background = $railBg
     $rail.CornerRadius = [System.Windows.CornerRadius]::new(2)
-    $rail.Margin = [System.Windows.Thickness]::new(0, 2, 0, 2)
+    $rail.Margin = [System.Windows.Thickness]::new(0, 3, 0, 3)
     [System.Windows.Controls.Grid]::SetColumn($rail, 0)
     [void]$grid.Children.Add($rail)
 
@@ -819,11 +1173,13 @@ function Show-Hint($Cmd) {
     [System.Windows.Controls.Canvas]::SetLeft($card, (Convert-X $x))
     [System.Windows.Controls.Canvas]::SetTop($card, (Convert-Y $y))
     [void]$layer.Children.Add($card)
+    $layer.Opacity = 0.0
     [void]$script:Canvas.Children.Add($layer)
+    $fadeIn = [System.Windows.Media.Animation.DoubleAnimation]::new(0.0, 1.0, [System.Windows.Duration]::new([TimeSpan]::FromMilliseconds(180)))
+    $layer.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fadeIn)
     $script:Hints[$id] = @{ Layer = $layer; Label = $label; X = [int][math]::Round($x); Y = [int][math]::Round($y); Width = $width; Height = $height; HasArrow = $hasToX }
 
-    if (-not $script:Window.IsVisible) { $script:Window.Show() }
-    $script:Window.Topmost = $true
+    Update-OverlayWindowVisibility
     [void]$script:Window.UpdateLayout()
 
     $actionResult = $null
@@ -850,6 +1206,8 @@ function Invoke-OverlayCommand($Cmd) {
     $action = [string]$Cmd.action
     switch ($action) {
         'show' { return Show-Hint $Cmd }
+        'ambient' { return Set-AmbientGlow $Cmd }
+        'cursor' { return Set-AiCursor $Cmd }
         'clear' {
             $n = $script:Hints.Count
             Clear-Hints
@@ -857,7 +1215,7 @@ function Invoke-OverlayCommand($Cmd) {
             return @{ ok = $true; action = 'clear'; count = $n; running = $true; visible = $false }
         }
         'status' {
-            $state = @{ ok = $true; action = 'status'; running = $true; visible = [bool]$script:Hints.Count; count = $script:Hints.Count; ids = @($script:Hints.Keys) }
+            $state = @{ ok = $true; action = 'status'; running = $true; visible = [bool]$script:Hints.Count; count = $script:Hints.Count; ids = @($script:Hints.Keys); ambient = [bool]$script:AmbientActive; ambient_mode = $script:AmbientMode; cursor_visible = [bool]$script:CursorVisible }
             if ($null -ne $script:ActionState) {
                 $a = $script:ActionState
                 $state.action_button = @{ id = $a.Id; label = $a.Label; active = [bool]$a.Active; sent = [bool]$a.Sent; x = $a.X; y = $a.Y; width = $a.Width; height = $a.Height }
@@ -866,6 +1224,9 @@ function Invoke-OverlayCommand($Cmd) {
         }
         'close' {
             $n = $script:Hints.Count
+            $script:AmbientActive = $false
+            if ($null -ne $script:AmbientLayer -and $null -ne $script:Canvas) { [void]$script:Canvas.Children.Remove($script:AmbientLayer) }
+            $script:AmbientLayer = $null
             Clear-Hints
             $script:Closing = $true
             Write-DaemonLog ("closing count={0}" -f $n)
@@ -951,7 +1312,7 @@ try {
     [void][NativeOverlay]::SetWindowLongPtr($handle, -20, [IntPtr]$exStyle)
 
     $script:Timer = [System.Windows.Threading.DispatcherTimer]::new()
-    $script:Timer.Interval = [TimeSpan]::FromMilliseconds(40)
+    $script:Timer.Interval = [TimeSpan]::FromMilliseconds(12)
     $script:Timer.Add_Tick({ Invoke-OverlayTick })
     $script:Timer.Start()
     Write-DaemonLog 'ready'
