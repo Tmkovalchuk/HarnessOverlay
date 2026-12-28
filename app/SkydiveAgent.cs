@@ -40,8 +40,6 @@ namespace HarnessOverlayApp
 
         private string ResolveApiKey()
         {
-            string key = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
-            if (!String.IsNullOrWhiteSpace(key)) return key.Trim();
             try
             {
                 string f = Path.Combine(projectRoot, "app", "deepseek.key");
@@ -52,6 +50,8 @@ namespace HarnessOverlayApp
                 }
             }
             catch { }
+            string key = Environment.GetEnvironmentVariable("DEEPSEEK_API_KEY");
+            if (!String.IsNullOrWhiteSpace(key)) return key.Trim();
             return null;
         }
 

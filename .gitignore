@@ -5,6 +5,8 @@ dist/
 *.user
 __pycache__/
 *.pyc
+*.key
+app/deepseek.key
 
 # Local proof screenshots contain desktop/chat context; keep them out of the public repository.
 docs/next-button-proof.png
