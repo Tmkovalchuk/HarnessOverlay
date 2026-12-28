@@ -57,9 +57,12 @@ namespace HarnessOverlayApp
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT pt);
         [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
@@ -143,7 +146,7 @@ namespace HarnessOverlayApp
                         }
                     }
 
-                    // Wait up to 220ms for UIA marks; overlay Set-of-Marks badges onto the JPEG
+                    // Wait up to 220ms for UIA marks; overlay Set-of-Marks badges + precision coordinate ruler onto the JPEG
                     if (uiaTask.Wait(220))
                     {
                         snap.WindowTitle = uiaSnap.WindowTitle;
@@ -156,6 +159,7 @@ namespace HarnessOverlayApp
                             DrawSetOfMarks(g, snap.Marks, bounds.Left, bounds.Top, sx, sy);
                         }
                     }
+                    DrawCoordinateRuler(g, targetW, targetH);
                 }
 
                 using (var ms = new MemoryStream(96 * 1024))
@@ -313,16 +317,68 @@ namespace HarnessOverlayApp
             return "";
         }
 
+        /// <summary>Draws a subtle 0..1000 coordinate ruler along edges + faint 10% crosshair ticks ONLY on the JPEG sent to the VLM.</summary>
+        public static void DrawCoordinateRuler(Graphics g, int w, int h)
+        {
+            using (var gridPen = new Pen(Color.FromArgb(32, 0, 180, 255), 1f))
+            using (var tickPen = new Pen(Color.FromArgb(145, 0, 200, 255), 1f))
+            using (var bg = new SolidBrush(Color.FromArgb(165, 10, 16, 28)))
+            using (var fg = new SolidBrush(Color.FromArgb(235, 125, 225, 255)))
+            using (var font = new Font("Segoe UI", 8f, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                gridPen.DashStyle = DashStyle.Dot;
+                for (int n = 100; n <= 900; n += 100)
+                {
+                    float x = w * n / 1000f;
+                    float y = h * n / 1000f;
+                    g.DrawLine(gridPen, x, 0, x, h);
+                    g.DrawLine(gridPen, 0, y, w, y);
+                    g.DrawLine(tickPen, x, 0, x, 10);
+                    g.DrawLine(tickPen, 0, y, 10, y);
+
+                    string lbl = n.ToString();
+                    g.FillRectangle(bg, x - 11, 1, 22, 11);
+                    g.DrawString(lbl, font, fg, x - 10, 1);
+                    g.FillRectangle(bg, 1, y - 6, 22, 11);
+                    g.DrawString(lbl, font, fg, 2, y - 6);
+                }
+            }
+        }
+
+        private static bool ForceFocusWindow(IntPtr target)
+        {
+            if (target == IntPtr.Zero) return false;
+            IntPtr fg = GetForegroundWindow();
+            if (fg == target) return true;
+            try
+            {
+                uint curTid = GetCurrentThreadId();
+                uint fgPid; uint fgTid = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
+                uint tPid; uint tTid = GetWindowThreadProcessId(target, out tPid);
+                bool a1 = fgTid != 0 && fgTid != curTid && AttachThreadInput(curTid, fgTid, true);
+                bool a2 = tTid != 0 && tTid != curTid && AttachThreadInput(curTid, tTid, true);
+                try
+                {
+                    BringWindowToTop(target);
+                    SetForegroundWindow(target);
+                }
+                finally
+                {
+                    if (a2) AttachThreadInput(curTid, tTid, false);
+                    if (a1) AttachThreadInput(curTid, fgTid, false);
+                }
+            }
+            catch { SetForegroundWindow(target); }
+            Thread.Sleep(45);
+            return GetForegroundWindow() == target;
+        }
+
         public static void FocusExternalWindow(int excludePid)
         {
             try
             {
                 IntPtr h = FindTopExternalWindow(excludePid);
-                if (h != IntPtr.Zero && h != GetForegroundWindow())
-                {
-                    SetForegroundWindow(h);
-                    Thread.Sleep(45);
-                }
+                if (h != IntPtr.Zero) ForceFocusWindow(h);
             }
             catch { }
         }
@@ -475,11 +531,7 @@ namespace HarnessOverlayApp
                 if (hAt != IntPtr.Zero)
                 {
                     IntPtr root = GetAncestor(hAt, GA_ROOT);
-                    if (root != IntPtr.Zero && root != GetForegroundWindow())
-                    {
-                        SetForegroundWindow(root);
-                        Thread.Sleep(45);
-                    }
+                    if (root != IntPtr.Zero) ForceFocusWindow(root);
                 }
             }
             catch { }
@@ -576,20 +628,32 @@ namespace HarnessOverlayApp
         public static bool TypeText(string text, bool pressEnter)
         {
             if (String.IsNullOrEmpty(text)) return false;
-            var keys = new List<INPUT>();
+            int size = Marshal.SizeOf(typeof(INPUT));
+            bool any = false;
             foreach (char ch in text)
             {
                 if (ch == '\r' || ch == '\n') continue;
-                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE } });
-                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } });
+                var pair = new INPUT[]
+                {
+                    new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE } },
+                    new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } }
+                };
+                SendInput(2, pair, size);
+                any = true;
+                Thread.Sleep(4); // Gentle 4ms pacing so Qt/Electron/Fusion/Chrome never drop characters
             }
             if (pressEnter)
             {
-                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = 0 } });
-                keys.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = KEYEVENTF_KEYUP } });
+                Thread.Sleep(25);
+                var ent = new INPUT[]
+                {
+                    new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = 0 } },
+                    new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x0D, wScan = 0, dwFlags = KEYEVENTF_KEYUP } }
+                };
+                SendInput(2, ent, size);
+                any = true;
             }
-            if (keys.Count == 0) return false;
-            return SendInput((uint)keys.Count, keys.ToArray(), Marshal.SizeOf(typeof(INPUT))) == keys.Count;
+            return any;
         }
 
         public static bool PressKeyCombo(string combo)

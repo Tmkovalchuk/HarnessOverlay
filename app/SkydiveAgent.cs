@@ -31,6 +31,7 @@ namespace HarnessOverlayApp
         private CancellationTokenSource activeCts;
 
         public event Action<SkydiveVisualState, string> StatusChanged;
+        public Func<System.Drawing.Rectangle> SelfHudBoundsProvider;
 
         public SkydiveAgent(string root, OverlayBridge overlayBridge)
         {
@@ -329,6 +330,9 @@ namespace HarnessOverlayApp
             var history = new List<string>();
             var recordedSteps = new List<SkillStep>();
             int verifiedChanges = 0;
+            int consecutiveStagnant = 0;
+            string lastActionSig = "";
+            bool useDeepThinkingNext = false;
             string primaryProcess = "";
             int maxSteps = actMode ? MaxSteps : 1;
 
@@ -357,7 +361,9 @@ namespace HarnessOverlayApp
                     if (ct.IsCancellationRequested) break;
 
                     var sw = Stopwatch.StartNew();
-                    ToolCallResult call = await CallDeepSeekAsync(apiKey, task, actMode, snap, history, step, ct);
+                    bool deepNow = useDeepThinkingNext;
+                    useDeepThinkingNext = false;
+                    ToolCallResult call = await CallDeepSeekAsync(apiKey, task, actMode, snap, history, step, deepNow, ct);
                     long apiMs = sw.ElapsedMilliseconds;
                     if (ct.IsCancellationRequested) break;
 
@@ -428,7 +434,25 @@ namespace HarnessOverlayApp
                         if (!hasTarget)
                         {
                             history.Add("Step " + step + ": click failed (no coordinates)");
+                            consecutiveStagnant++;
+                            useDeepThinkingNext = true;
                             continue;
+                        }
+                        // Self-HUD guard: never click our own Skydive capsule!
+                        if (SelfHudBoundsProvider != null)
+                        {
+                            try
+                            {
+                                var hudRect = SelfHudBoundsProvider();
+                                if (!hudRect.IsEmpty && hudRect.Contains(tx, ty))
+                                {
+                                    Log("STEP " + step + " BLOCKED self-HUD click at (" + tx + "," + ty + ")");
+                                    history.Add("Step " + step + ": BLOCKED (coordinates hit Skydive HUD bar at bottom — pick target inside the app window above it!)");
+                                    useDeepThinkingNext = true;
+                                    continue;
+                                }
+                            }
+                            catch { }
                         }
                         string lbl = GetStr(args, "label");
                         if (String.IsNullOrEmpty(lbl)) lbl = resolvedLabel.Length > 0 ? resolvedLabel : "элемент";
@@ -467,9 +491,29 @@ namespace HarnessOverlayApp
                         if (ok && verified)
                         {
                             recordedSteps.Add(new SkillStep { Tool = name, Label = resolvedLabel, NormX = nrx, NormY = nry });
+                            consecutiveStagnant = 0;
                         }
-                        history.Add("Step " + step + ": " + name + " '" + lbl + "' at norm(" + nrx + "," + nry + ") -> " + (ok ? (verified ? "verified changed" : "WARNING NO SCREEN CHANGE (click likely missed, adjust coordinates or try shortcut)") : "cancelled"));
+                        else
+                        {
+                            consecutiveStagnant++;
+                            useDeepThinkingNext = true;
+                        }
+                        string sig = name + ":" + (nrx / 20) + ":" + (nry / 20);
+                        if (sig == lastActionSig)
+                        {
+                            consecutiveStagnant++;
+                            useDeepThinkingNext = true;
+                            history.Add("STUCK ALERT: You just repeated the exact same click at norm(" + nrx + "," + nry + "). Do NOT click the same spot again — choose a different control, menu, or shortcut!");
+                        }
+                        lastActionSig = sig;
+                        history.Add("Step " + step + ": " + name + " '" + lbl + "' at norm(" + nrx + "," + nry + ") -> " + (ok ? (verified ? "verified changed" : "WARNING NO SCREEN CHANGE (click missed — adjust coordinates or try shortcut)") : "cancelled"));
                         if (!ok) break;
+                        if (consecutiveStagnant >= 4)
+                        {
+                            Log("ABORT stagnation limit reached (" + consecutiveStagnant + ")");
+                            Emit(SkydiveVisualState.Error, "Застрял — проверьте окно");
+                            break;
+                        }
                     }
                     else if (name == "drag")
                     {
@@ -634,7 +678,7 @@ namespace HarnessOverlayApp
             public string Error;
         }
 
-        private async Task<ToolCallResult> CallDeepSeekAsync(string apiKey, string task, bool actMode, ScreenSnapshot snap, List<string> history, int step, CancellationToken ct)
+        private async Task<ToolCallResult> CallDeepSeekAsync(string apiKey, string task, bool actMode, ScreenSnapshot snap, List<string> history, int step, bool deepThinking, CancellationToken ct)
         {
             var sbMarks = new StringBuilder();
             if (snap.Marks != null && snap.Marks.Count > 0)
@@ -650,8 +694,8 @@ namespace HarnessOverlayApp
             }
 
             string sysPrompt = actMode
-                ? "You are Skydive, an ultra-fast Windows desktop autonomous agent. You see the live screenshot with optional yellow numbered marks [1]..[N]. Coordinates x,y are normalized 0..1000 (0,0 top-left, 1000,1000 bottom-right). Perform ONE crisp tool call per step to accomplish the user's goal.\n" + SkydiveSkills.MasterPromptRules
-                : "You are Skydive in GUIDE mode ('Покажи'). You must NOT click. Look at the screenshot and call `highlight` with either `mark` (if a yellow badge matches) or exact visual normalized `x,y` (0..1000) and a short Russian `label` telling the user what to click.\n" + SkydiveSkills.MasterPromptRules;
+                ? "You are Skydive, a universal high-precision Windows desktop autonomous agent. The screenshot has a faint cyan dotted 0..1000 coordinate grid labeled 100..900 along the top and left edges (0,0 top-left, 1000,1000 bottom-right) plus optional yellow numbered UI marks [1]..[N]. Use the cyan ruler grid to read EXACT x,y coordinates to within ±5 units! Perform ONE crisp tool call per step.\n" + SkydiveSkills.MasterPromptRules
+                : "You are Skydive in GUIDE mode ('Покажи'). Do NOT click. Use the cyan 0..1000 coordinate grid or yellow numbered marks [1]..[N] and call `highlight` with exact `mark` or `x,y` (0..1000) and a short Russian `label`.\n" + SkydiveSkills.MasterPromptRules;
 
             var userText = new StringBuilder();
             userText.Append("Task: ").Append(task).Append("\n");
@@ -663,14 +707,14 @@ namespace HarnessOverlayApp
                 userText.Append("Previous steps:\n");
                 foreach (string h in history) userText.Append("- ").Append(h).Append("\n");
             }
-            userText.Append("Step ").Append(step).Append(": choose the next tool call.");
+            userText.Append("Step ").Append(step).Append(deepThinking ? " (RECOVERY MODE — think carefully about why the previous step stalled and pick a better action):" : ": choose the next tool call.");
 
             var payload = new Dictionary<string, object>
             {
                 { "model", ModelId },
-                { "thinking", new Dictionary<string, object> { { "type", "disabled" } } },
+                { "thinking", new Dictionary<string, object> { { "type", deepThinking ? "enabled" : "disabled" } } },
                 { "tool_choice", "required" },
-                { "max_tokens", 280 },
+                { "max_tokens", deepThinking ? 650 : 280 },
                 { "temperature", 0.1 },
                 { "messages", new object[]
                     {

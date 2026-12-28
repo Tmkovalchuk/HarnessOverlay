@@ -75,6 +75,7 @@ namespace HarnessOverlayApp
             bridge = new OverlayBridge(Path.Combine(projectRoot, "app"));
             skydiveAgent = new SkydiveAgent(projectRoot, bridge);
             skydiveAgent.StatusChanged += OnAgentStatusChanged;
+            skydiveAgent.SelfHudBoundsProvider = delegate { return (skydivePill != null && !skydivePill.IsDisposed && skydivePill.Visible) ? skydivePill.Bounds : Rectangle.Empty; };
             voice = new VoiceClient(projectRoot); voice.Message += OnVoiceMessage;
             BuildSkydivePill();
             Text = "Harness Overlay";
