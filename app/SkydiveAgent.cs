@@ -181,6 +181,7 @@ namespace HarnessOverlayApp
                     ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
                     var sw = Stopwatch.StartNew();
                     ToolCallResult call = null;
+                    bool transientErr = false;
                     try
                     {
                         call = await CallDeepSeekWatchAsync(apiKey, goal, snap, watchHistory, checkNum, ct);
@@ -189,7 +190,11 @@ namespace HarnessOverlayApp
                     catch (Exception netEx)
                     {
                         Log("WATCH transient net error: " + netEx.Message + " -> retrying in 2s");
-                        Emit(SkydiveVisualState.Listening, "Связь восстановлена · продолжаю присмотр…");
+                        transientErr = true;
+                    }
+                    if (transientErr)
+                    {
+                        Emit(SkydiveVisualState.Listening, "Связь восстанавливается · продолжаю присмотр…");
                         await Task.Delay(2000, ct);
                         continue;
                     }
