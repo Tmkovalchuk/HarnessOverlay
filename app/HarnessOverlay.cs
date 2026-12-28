@@ -1285,6 +1285,7 @@ namespace HarnessOverlayApp
             if (tray != null) tray.Visible = true;
             if (skydivePill != null && !skydivePill.IsDisposed) { skydivePill.Show(); skydivePill.TopMost = true; }
             if (killSwitchTimer != null) killSwitchTimer.Start();
+            if (skydiveAgent != null) Task.Run(delegate { skydiveAgent.EnsureDeepSeekHarnessRunning(false); });
             StartVoiceWorker();
             statusTimer.Start();
             await RefreshStatus(true);

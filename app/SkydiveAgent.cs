@@ -124,32 +124,51 @@ namespace HarnessOverlayApp
                 Task.Run(async delegate { await RunLoopAsync(task.Trim(), mode == SkydiveRunMode.Act, cts.Token); });
         }
 
-        /// <summary>Launches or focuses DeepSeek Harness desktop app for fast computer-use collaboration.</summary>
-        public bool LaunchDeepSeekHarness()
+        /// <summary>Ensures DeepSeek Harness Desktop is running (starts it silently if not yet running).</summary>
+        public bool EnsureDeepSeekHarnessRunning(bool focusIfRunning)
         {
-            if (SkydiveNative.SwitchToAppWindow("deepseek harness", selfPid))
-            {
-                Log("HARNESS focused existing desktop window");
-                return true;
-            }
             try
             {
+                bool running = false;
+                foreach (var p in Process.GetProcesses())
+                {
+                    try
+                    {
+                        if (p.Id == selfPid) continue;
+                        string pn = (p.ProcessName ?? "").ToLowerInvariant();
+                        if (pn.Contains("deepseek harness")) { running = true; break; }
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+                if (running)
+                {
+                    if (focusIfRunning) SkydiveNative.SwitchToAppWindow("deepseek harness", selfPid);
+                    return true;
+                }
                 string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
                 string exe = Path.Combine(localApp, "Programs", "DeepSeek Harness", "DeepSeek Harness.exe");
                 if (File.Exists(exe))
                 {
-                    Process.Start(new ProcessStartInfo { FileName = exe, UseShellExecute = true });
-                    Log("HARNESS launched " + exe);
+                    Process.Start(new ProcessStartInfo { FileName = exe, WorkingDirectory = Path.GetDirectoryName(exe), UseShellExecute = true });
+                    Log("HARNESS auto-launched " + exe);
                     return true;
                 }
             }
-            catch (Exception ex) { Log("HARNESS launch error: " + ex.Message); }
+            catch (Exception ex) { Log("HARNESS ensure error: " + ex.Message); }
             return false;
+        }
+
+        /// <summary>Launches or focuses DeepSeek Harness desktop app for fast computer-use collaboration.</summary>
+        public bool LaunchDeepSeekHarness()
+        {
+            return EnsureDeepSeekHarnessRunning(true);
         }
 
         private async Task RunWatchLoopAsync(string goal, CancellationToken ct)
         {
             Log("WATCH-FOREVER start goal=\"" + goal.Replace("\"", "'") + "\"");
+            EnsureDeepSeekHarnessRunning(false);
             string apiKey = ResolveApiKey();
             if (String.IsNullOrEmpty(apiKey))
             {
@@ -505,7 +524,8 @@ namespace HarnessOverlayApp
                 {
                     try
                     {
-                        Process.Start(new ProcessStartInfo { FileName = launchExe, UseShellExecute = true });
+                        string expanded = Environment.ExpandEnvironmentVariables(launchExe);
+                        Process.Start(new ProcessStartInfo { FileName = expanded, UseShellExecute = true });
                         switched = true;
                         Thread.Sleep(220);
                     }

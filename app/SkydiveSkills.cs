@@ -298,7 +298,7 @@ namespace HarnessOverlayApp
             new[] { "notion", "", "ноушен", "ноушене", "notion" },
             new[] { "cursor", "", "курсор", "cursor" },
             new[] { "antigravity", "", "антигравити", "antigravity" },
-            new[] { "deepseek harness", "", "харнесс", "харнес", "дипсик харнесс", "дипсик харнес", "harness", "deepseek harness", "dsh" }
+            new[] { "deepseek harness", "%LOCALAPPDATA%\\Programs\\DeepSeek Harness\\DeepSeek Harness.exe", "харнесс", "харнес", "дипсик харнесс", "дипсик харнес", "harness", "deepseek harness", "dsh" }
         };
 
         public static bool MapAppAlias(string phrase, out string processKeyword, out string launchExe)
