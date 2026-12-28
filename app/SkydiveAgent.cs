@@ -436,6 +436,8 @@ namespace HarnessOverlayApp
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · «" + lbl + "» (" + apiMs + " мс)");
 
                         await Task.Delay(55, ct);
+                        var vBounds = new System.Drawing.Rectangle(snap.ScreenLeft, snap.ScreenTop, snap.ScreenWidth, snap.ScreenHeight);
+                        byte[] beforeClickFp = SkydiveNative.CaptureTinyFingerprint(vBounds);
                         bool mouseWins;
                         bool ok = SkydiveNative.GlideAndClick(tx, ty, name == "double_click", name == "right_click", ct, out mouseWins);
                         if (mouseWins)
@@ -444,11 +446,10 @@ namespace HarnessOverlayApp
                             Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью");
                             break;
                         }
-                        // Fast 5ms visual self-verification: did the click actually change the screen?
+                        // Fast 5ms visual self-verification comparing screen right before click vs right after click (overlay already present in both!)
                         await Task.Delay(110, ct);
-                        var vBounds = new System.Drawing.Rectangle(snap.ScreenLeft, snap.ScreenTop, snap.ScreenWidth, snap.ScreenHeight);
-                        double diff = SkydiveNative.ComputeDiffPercent(snap.Fingerprint, SkydiveNative.CaptureTinyFingerprint(vBounds));
-                        if (ok && diff >= 0.0 && diff < 0.35)
+                        double diff = SkydiveNative.ComputeDiffPercent(beforeClickFp, SkydiveNative.CaptureTinyFingerprint(vBounds));
+                        if (ok && diff >= 0.0 && diff < 0.25)
                         {
                             Log(String.Format("STEP {0} VERIFY MISS diff={1:0.00}% -> fast retry click", step, diff));
                             Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Перепроверяю клик…");
@@ -456,18 +457,18 @@ namespace HarnessOverlayApp
                             ok = SkydiveNative.GlideAndClick(tx, ty, name == "double_click", name == "right_click", ct, out mouseWins);
                             if (mouseWins) { Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью"); break; }
                             await Task.Delay(110, ct);
-                            diff = SkydiveNative.ComputeDiffPercent(snap.Fingerprint, SkydiveNative.CaptureTinyFingerprint(vBounds));
+                            diff = SkydiveNative.ComputeDiffPercent(beforeClickFp, SkydiveNative.CaptureTinyFingerprint(vBounds));
                         }
-                        bool verified = diff < 0.0 || diff >= 0.35;
+                        bool verified = diff < 0.0 || diff >= 0.25;
                         if (ok && verified) verifiedChanges++;
                         Log(String.Format("STEP {0} EXEC {1} ok={2} verified={3} diff={4:0.00}%", step, name, ok, verified, diff));
+                        int nrx = snap.ScreenWidth > 0 ? (int)Math.Round((tx - snap.ScreenLeft) * 1000.0 / snap.ScreenWidth) : 500;
+                        int nry = snap.ScreenHeight > 0 ? (int)Math.Round((ty - snap.ScreenTop) * 1000.0 / snap.ScreenHeight) : 500;
                         if (ok && verified)
                         {
-                            int nrx = snap.ScreenWidth > 0 ? (int)Math.Round((tx - snap.ScreenLeft) * 1000.0 / snap.ScreenWidth) : 500;
-                            int nry = snap.ScreenHeight > 0 ? (int)Math.Round((ty - snap.ScreenTop) * 1000.0 / snap.ScreenHeight) : 500;
                             recordedSteps.Add(new SkillStep { Tool = name, Label = resolvedLabel, NormX = nrx, NormY = nry });
                         }
-                        history.Add("Step " + step + ": " + name + " '" + lbl + "' at (" + tx + "," + ty + ") -> " + (ok ? (verified ? "verified changed" : "WARNING NO SCREEN CHANGE (click likely missed, adjust coordinates or try shortcut)") : "cancelled"));
+                        history.Add("Step " + step + ": " + name + " '" + lbl + "' at norm(" + nrx + "," + nry + ") -> " + (ok ? (verified ? "verified changed" : "WARNING NO SCREEN CHANGE (click likely missed, adjust coordinates or try shortcut)") : "cancelled"));
                         if (!ok) break;
                     }
                     else if (name == "drag")
@@ -597,10 +598,20 @@ namespace HarnessOverlayApp
 
             int nx = GetInt(args, "x", -1);
             int ny = GetInt(args, "y", -1);
-            if (nx >= 0 && nx <= 1000 && ny >= 0 && ny <= 1000)
+            if (nx >= 0 && ny >= 0)
             {
-                tx = snap.ScreenLeft + (int)Math.Round(nx * snap.ScreenWidth / 1000.0);
-                ty = snap.ScreenTop + (int)Math.Round(ny * snap.ScreenHeight / 1000.0);
+                if (nx <= 1000 && ny <= 1000)
+                {
+                    tx = snap.ScreenLeft + (int)Math.Round(nx * snap.ScreenWidth / 1000.0);
+                    ty = snap.ScreenTop + (int)Math.Round(ny * snap.ScreenHeight / 1000.0);
+                }
+                else if (nx <= snap.ScreenWidth && ny <= snap.ScreenHeight)
+                {
+                    // Fallback if model passed physical desktop pixels directly
+                    tx = snap.ScreenLeft + nx;
+                    ty = snap.ScreenTop + ny;
+                }
+                else return false;
                 int nw = GetInt(args, "width", 0);
                 int nh = GetInt(args, "height", 0);
                 rw = nw > 5 ? (int)Math.Round(nw * snap.ScreenWidth / 1000.0) : 76;

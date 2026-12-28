@@ -42,9 +42,14 @@ namespace HarnessOverlayApp
             "MASTER SKILL RULES:\n" +
             "1. ALWAYS think briefly in `reason`: what is on screen RIGHT NOW, what is already done, and what single next micro-action advances the goal.\n" +
             "2. ALWAYS prefer keyboard shortcuts when faster and unambiguous (Fusion 360: C=Circle, L=Line, R=Rectangle, E=Extrude, F=Fillet, H=Hole, D=Dimension, M=Move, Ctrl+S=Save; Browser: Ctrl+T/L/W, F5; Windows: Ctrl+C/V/Z/Y/F/A).\n" +
-            "3. Fusion 360 CAD workflow: Create Sketch is the FIRST leftmost icon under SOLID (~x=98, y=88), Extrude is the SECOND icon (~x=127, y=88). Inside a Sketch, FIRST draw geometry (C/R/L + clicks + dimensions), NEVER click Finish Sketch on an empty sketch! To cut a hole in a solid, extrude a sketch profile through the body with Operation=Cut.\n" +
+            "3. Fusion 360 CAD workflow:\n" +
+            "   - Create Sketch is the FIRST leftmost icon under SOLID (~x=98, y=88). Extrude is the SECOND icon (~x=127, y=88).\n" +
+            "   - IMPORTANT: Inside a Sketch, to draw a Circle (C): click center (500,500) THEN on the next step click a 2nd point away from center (e.g. 585,500) to COMPLETE the circle! Never type numbers while mouse is still on center.\n" +
+            "   - IMPORTANT: To draw a 2-Point Rectangle (R): click first corner (475,475) THEN on the next step click opposite corner (525,525) to COMPLETE the square!\n" +
+            "   - PRO TIP for a cylinder with a square hole: draw BOTH the outer circle (500,500 -> 585,500) AND the inner square (475,475 -> 525,525) in the SAME sketch, click Finish Sketch, press E (Extrude), click the ring between circle and square (~555,500), type 50 and press Enter!\n" +
+            "   - NEVER click Finish Sketch while the sketch is still empty.\n" +
             "4. When clicking a visible button that has a yellow numbered badge [N], ALWAYS pass `mark: N`.\n" +
-            "5. Never click the Skydive HUD capsule at the bottom of the screen. Call `done` ONLY when the requested result is visibly complete on screen.\n";
+            "5. ALWAYS pass normalized 0..1000 coordinates for x,y. Never click the Skydive HUD capsule at the bottom. Call `done` ONLY when the requested 3D/UI result is visibly complete on screen.\n";
 
         public SkydiveSkills(string projectRoot)
         {
