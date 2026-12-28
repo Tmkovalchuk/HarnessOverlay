@@ -241,6 +241,34 @@ namespace HarnessOverlayApp
             return new[] { wanted };
         }
 
+        public static string GetTopExternalProcess(int excludePid, out IntPtr hwnd)
+        {
+            hwnd = FindTopExternalWindow(excludePid);
+            if (hwnd == IntPtr.Zero) return "";
+            try
+            {
+                uint pid = 0;
+                GetWindowThreadProcessId(hwnd, out pid);
+                if (pid > 0) using (var p = Process.GetProcessById((int)pid)) return p.ProcessName ?? "";
+            }
+            catch { }
+            return "";
+        }
+
+        public static void FocusExternalWindow(int excludePid)
+        {
+            try
+            {
+                IntPtr h = FindTopExternalWindow(excludePid);
+                if (h != IntPtr.Zero && h != GetForegroundWindow())
+                {
+                    SetForegroundWindow(h);
+                    Thread.Sleep(45);
+                }
+            }
+            catch { }
+        }
+
         private static IntPtr FindTopExternalWindow(int excludePid)
         {
             IntPtr h = GetForegroundWindow();
@@ -450,7 +478,7 @@ namespace HarnessOverlayApp
         {
             if (String.IsNullOrWhiteSpace(combo)) return false;
             string[] parts = combo.Trim().ToLowerInvariant().Split('+');
-            bool ctrl = false, alt = false, shift = false;
+            bool ctrl = false, alt = false, shift = false, win = false;
             string main = "";
             foreach (string raw in parts)
             {
@@ -458,11 +486,13 @@ namespace HarnessOverlayApp
                 if (p == "ctrl" || p == "control") ctrl = true;
                 else if (p == "alt") alt = true;
                 else if (p == "shift") shift = true;
+                else if (p == "win" || p == "meta" || p == "super") win = true;
                 else main = p;
             }
             ushort vk = ResolveVk(main);
             if (vk == 0) return false;
             var seq = new List<INPUT>();
+            if (win) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x5B } });
             if (ctrl) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x11 } });
             if (alt) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x12 } });
             if (shift) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x10 } });
@@ -471,6 +501,7 @@ namespace HarnessOverlayApp
             if (shift) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x10, dwFlags = KEYEVENTF_KEYUP } });
             if (alt) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x12, dwFlags = KEYEVENTF_KEYUP } });
             if (ctrl) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x11, dwFlags = KEYEVENTF_KEYUP } });
+            if (win) seq.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wVk = 0x5B, dwFlags = KEYEVENTF_KEYUP } });
             return SendInput((uint)seq.Count, seq.ToArray(), Marshal.SizeOf(typeof(INPUT))) == seq.Count;
         }
 

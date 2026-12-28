@@ -24,6 +24,7 @@ namespace HarnessOverlayApp
         private readonly string debugShotPath;
         private readonly object logGate = new object();
         private readonly OverlayBridge bridge;
+        private readonly SkydiveSkills skills;
         private readonly int selfPid;
         private readonly HttpClient http;
         private readonly object runGate = new object();
@@ -37,8 +38,9 @@ namespace HarnessOverlayApp
             logPath = Path.Combine(root, "skydive.log");
             debugShotPath = Path.Combine(root, "skydive-last-step.jpg");
             bridge = overlayBridge;
+            skills = new SkydiveSkills(root);
             selfPid = Process.GetCurrentProcess().Id;
-            Log("=== SkydiveAgent started pid=" + selfPid + " model=" + ModelId + " ===");
+            Log("=== SkydiveAgent started pid=" + selfPid + " model=" + ModelId + " learnedSkills=" + skills.LearnedCount + " ===");
             try
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
@@ -245,9 +247,70 @@ namespace HarnessOverlayApp
             return true;
         }
 
+        private bool TryReplaySkill(string task, bool actMode, CancellationToken ct)
+        {
+            if (!actMode) return false;
+            var sw = Stopwatch.StartNew();
+            IntPtr topHwnd;
+            string activeProc = SkydiveNative.GetTopExternalProcess(selfPid, out topHwnd);
+            SkillEntry skill = skills.Match(task, activeProc);
+            if (skill == null || skill.Steps == null || skill.Steps.Count == 0) return false;
+
+            Log("SKILL HIT source=" + skill.Source + " proc=" + activeProc + " pattern=\"" + skill.Pattern + "\" steps=" + skill.Steps.Count);
+            SkydiveNative.FocusExternalWindow(selfPid);
+
+            var bounds = System.Windows.Forms.SystemInformation.VirtualScreen;
+            foreach (var st in skill.Steps)
+            {
+                if (ct.IsCancellationRequested) return true;
+                if (st.Tool == "press_key" && !String.IsNullOrEmpty(st.Key))
+                {
+                    SkydiveNative.PressKeyCombo(st.Key);
+                }
+                else if (st.Tool == "type_text" && !String.IsNullOrEmpty(st.Text))
+                {
+                    SkydiveNative.TypeText(st.Text, st.PressEnter);
+                }
+                else if (st.Tool == "scroll")
+                {
+                    int delta = (st.Direction == "up" ? 1 : -1) * Math.Max(1, st.Amount) * 140;
+                    SkydiveNative.ScrollWheel(delta);
+                }
+                else if (st.Tool == "click" || st.Tool == "double_click" || st.Tool == "right_click")
+                {
+                    int tx = 0, ty = 0, rx = 0, ry = 0, rw = 76, rh = 44;
+                    UiMark live = !String.IsNullOrEmpty(st.Label) ? SkydiveNative.FindControlFast(st.Label, selfPid) : null;
+                    if (live != null)
+                    {
+                        tx = live.CenterX; ty = live.CenterY; rx = live.X; ry = live.Y; rw = live.Width; rh = live.Height;
+                    }
+                    else
+                    {
+                        tx = bounds.Left + (int)Math.Round(st.NormX * bounds.Width / 1000.0);
+                        ty = bounds.Top + (int)Math.Round(st.NormY * bounds.Height / 1000.0);
+                        rx = tx - rw / 2; ry = ty - rh / 2;
+                    }
+                    ShowPencilTarget("Скил: " + (st.Label ?? "клик"), rx, ry, rw, rh, tx, ty, "Скил", "act");
+                    bool mouseWins;
+                    SkydiveNative.GlideAndClick(tx, ty, st.Tool == "double_click", st.Tool == "right_click", ct, out mouseWins);
+                    if (mouseWins)
+                    {
+                        Emit(SkydiveVisualState.Idle, "Вы перехватили управление");
+                        return true;
+                    }
+                }
+                if (skill.Steps.Count > 1) Thread.Sleep(110);
+            }
+            Emit(SkydiveVisualState.Idle, "Скил выполнен · " + sw.ElapsedMilliseconds + " мс");
+            Log("SKILL DONE ms=" + sw.ElapsedMilliseconds);
+            return true;
+        }
+
         private async Task RunLoopAsync(string task, bool actMode, CancellationToken ct)
         {
             Log("TASK start mode=" + (actMode ? "ACT" : "GUIDE") + " text=\"" + task.Replace("\"", "'") + "\"");
+            // 0. Instant Learned & Master Skill replay (~15-90ms, 0 API calls!)
+            if (TryReplaySkill(task, actMode, ct)) return;
             // 1. OpenSky-style instant UIA fast-path (~40-100ms, 0 API calls)
             if (TryFastLocalPath(task, actMode, ct))
             {
@@ -264,6 +327,8 @@ namespace HarnessOverlayApp
             }
 
             var history = new List<string>();
+            var recordedSteps = new List<SkillStep>();
+            string primaryProcess = "";
             int maxSteps = actMode ? MaxSteps : 1;
 
             try
@@ -280,6 +345,7 @@ namespace HarnessOverlayApp
                         SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
 
                     ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
+                    if (String.IsNullOrEmpty(primaryProcess) && !String.IsNullOrEmpty(snap.ProcessName)) primaryProcess = snap.ProcessName;
                     Log(String.Format("STEP {0} capture={1}ms screen={2}x{3}@{4},{5} win=\"{6}\" proc={7} marks={8} jpegKB={9:0.0}",
                         step, snap.CaptureMs, snap.ScreenWidth, snap.ScreenHeight, snap.ScreenLeft, snap.ScreenTop,
                         (snap.WindowTitle ?? "").Replace("\"", "'"), snap.ProcessName ?? "", snap.Marks.Count,
@@ -312,8 +378,17 @@ namespace HarnessOverlayApp
                     {
                         string summary = GetStr(args, "summary");
                         if (String.IsNullOrEmpty(summary)) summary = "Готово";
+                        if (actMode && recordedSteps.Count > 0)
+                        {
+                            skills.RecordSuccess(task, primaryProcess, recordedSteps);
+                            Log("SKILL LEARNED proc=" + primaryProcess + " steps=" + recordedSteps.Count + " totalLearned=" + skills.LearnedCount);
+                            Emit(SkydiveVisualState.Idle, summary + " · записала в скил (" + apiMs + " мс)");
+                        }
+                        else
+                        {
+                            Emit(SkydiveVisualState.Idle, summary + " (" + apiMs + " мс)");
+                        }
                         Log("TASK done: " + summary);
-                        Emit(SkydiveVisualState.Idle, summary + " (" + apiMs + " мс)");
                         break;
                     }
 
@@ -366,6 +441,12 @@ namespace HarnessOverlayApp
                             break;
                         }
                         Log("STEP " + step + " EXEC " + name + " ok=" + ok);
+                        if (ok)
+                        {
+                            int nrx = snap.ScreenWidth > 0 ? (int)Math.Round((tx - snap.ScreenLeft) * 1000.0 / snap.ScreenWidth) : 500;
+                            int nry = snap.ScreenHeight > 0 ? (int)Math.Round((ty - snap.ScreenTop) * 1000.0 / snap.ScreenHeight) : 500;
+                            recordedSteps.Add(new SkillStep { Tool = name, Label = resolvedLabel, NormX = nrx, NormY = nry });
+                        }
                         history.Add("Step " + step + ": " + name + " '" + lbl + "' at (" + tx + "," + ty + ") -> " + (ok ? "ok" : "cancelled"));
                         if (!ok) break;
                     }
@@ -373,15 +454,19 @@ namespace HarnessOverlayApp
                     {
                         string text = GetStr(args, "text");
                         bool enter = GetBool(args, "press_enter", false);
+                        SkydiveNative.FocusExternalWindow(selfPid);
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Печатаю (" + apiMs + " мс)");
                         bool ok = SkydiveNative.TypeText(text, enter);
+                        if (ok) recordedSteps.Add(new SkillStep { Tool = "type_text", Text = text, PressEnter = enter });
                         history.Add("Step " + step + ": type_text len=" + text.Length + " enter=" + enter + " -> " + (ok ? "ok" : "fail"));
                     }
                     else if (name == "press_key")
                     {
                         string key = GetStr(args, "key");
+                        SkydiveNative.FocusExternalWindow(selfPid);
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · " + key.ToUpperInvariant() + " (" + apiMs + " мс)");
                         bool ok = SkydiveNative.PressKeyCombo(key);
+                        if (ok) recordedSteps.Add(new SkillStep { Tool = "press_key", Key = key, Label = key.ToUpperInvariant() });
                         history.Add("Step " + step + ": press_key '" + key + "' -> " + (ok ? "ok" : "fail"));
                     }
                     else if (name == "scroll")
@@ -389,8 +474,10 @@ namespace HarnessOverlayApp
                         string dir = GetStr(args, "direction").ToLowerInvariant();
                         int amt = GetInt(args, "amount", 3);
                         int delta = (dir == "up" ? 1 : -1) * Math.Max(1, Math.Min(10, amt)) * 140;
+                        SkydiveNative.FocusExternalWindow(selfPid);
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Прокрутка (" + apiMs + " мс)");
                         SkydiveNative.ScrollWheel(delta);
+                        recordedSteps.Add(new SkillStep { Tool = "scroll", Direction = dir, Amount = amt });
                         history.Add("Step " + step + ": scroll " + dir + " " + amt);
                     }
                     else
@@ -506,8 +593,8 @@ namespace HarnessOverlayApp
             }
 
             string sysPrompt = actMode
-                ? "You are Skydive, an ultra-fast Windows desktop autonomous agent. You see the live screenshot with optional yellow numbered marks [1]..[N]. Coordinates x,y are normalized 0..1000 (0,0 top-left, 1000,1000 bottom-right). Prefer passing `mark` when a yellow badge covers the exact target; otherwise pass exact visual `x,y` (works in Fusion 360, games, custom UI). Perform ONE crisp tool call per step to accomplish the user's goal. Call `done` with a short Russian summary as soon as the task is complete."
-                : "You are Skydive in GUIDE mode ('Покажи'). You must NOT click. Look at the screenshot and call `highlight` with either `mark` (if a yellow badge matches) or exact visual normalized `x,y` (0..1000) and a short Russian `label` telling the user what to click.";
+                ? "You are Skydive, an ultra-fast Windows desktop autonomous agent. You see the live screenshot with optional yellow numbered marks [1]..[N]. Coordinates x,y are normalized 0..1000 (0,0 top-left, 1000,1000 bottom-right). Perform ONE crisp tool call per step to accomplish the user's goal.\n" + SkydiveSkills.MasterPromptRules
+                : "You are Skydive in GUIDE mode ('Покажи'). You must NOT click. Look at the screenshot and call `highlight` with either `mark` (if a yellow badge matches) or exact visual normalized `x,y` (0..1000) and a short Russian `label` telling the user what to click.\n" + SkydiveSkills.MasterPromptRules;
 
             var userText = new StringBuilder();
             userText.Append("Task: ").Append(task).Append("\n");
