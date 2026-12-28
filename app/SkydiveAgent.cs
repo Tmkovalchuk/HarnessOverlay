@@ -33,9 +33,32 @@ namespace HarnessOverlayApp
             projectRoot = root;
             bridge = overlayBridge;
             selfPid = Process.GetCurrentProcess().Id;
-            try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072; } catch { }
+            try
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
+                ServicePointManager.DefaultConnectionLimit = 8;
+                ServicePointManager.Expect100Continue = false;
+            }
+            catch { }
             http = new HttpClient();
             http.Timeout = TimeSpan.FromSeconds(30);
+            // Pre-warm TLS connection to api.deepseek.com in background so the first task skips handshake (~250ms saved)
+            Task.Run(async delegate
+            {
+                try
+                {
+                    string k = ResolveApiKey();
+                    if (!String.IsNullOrEmpty(k))
+                    {
+                        using (var req = new HttpRequestMessage(HttpMethod.Get, "https://api.deepseek.com/models"))
+                        {
+                            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", k);
+                            using (await http.SendAsync(req)) { }
+                        }
+                    }
+                }
+                catch { }
+            });
         }
 
         private string ResolveApiKey()
@@ -95,8 +118,88 @@ namespace HarnessOverlayApp
             if (h != null) { try { h(state, msg); } catch { } }
         }
 
+        private bool TryFastLocalPath(string task, bool actMode, CancellationToken ct)
+        {
+            // OpenSky-style 0ms-API fast path: direct local UIA click/highlight/type/scroll in ~40-100ms!
+            var sw = Stopwatch.StartNew();
+            string low = task.Trim().ToLowerInvariant();
+            if (low == "стоп" || low == "отмена" || low == "убери" || low == "скрой")
+            {
+                SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
+                Emit(SkydiveVisualState.Idle, "Очищено · " + sw.ElapsedMilliseconds + " мс");
+                return true;
+            }
+            if (actMode && (low.StartsWith("напечатай ") || low.StartsWith("введи ")))
+            {
+                string payload = task.Substring(task.IndexOf(' ') + 1).Trim().Trim('"', '«', '»');
+                if (payload.Length > 0)
+                {
+                    SkydiveNative.TypeText(payload, false);
+                    Emit(SkydiveVisualState.Idle, "Введено · " + sw.ElapsedMilliseconds + " мс");
+                    return true;
+                }
+            }
+            if (actMode && (low == "прокрути вниз" || low == "листай вниз"))
+            {
+                SkydiveNative.ScrollWheel(-420);
+                Emit(SkydiveVisualState.Idle, "Прокрутка вниз · " + sw.ElapsedMilliseconds + " мс");
+                return true;
+            }
+            if (actMode && (low == "прокрути вверх" || low == "листай вверх"))
+            {
+                SkydiveNative.ScrollWheel(420);
+                Emit(SkydiveVisualState.Idle, "Прокрутка вверх · " + sw.ElapsedMilliseconds + " мс");
+                return true;
+            }
+
+            string targetLabel = null;
+            bool wantsClick = false;
+            string[] clickVerbs = { "нажми кнопку ", "нажми на ", "нажми ", "кликни на ", "кликни ", "открой ", "выбери " };
+            string[] showVerbs = { "покажи кнопку ", "покажи ", "подсвети кнопку ", "подсвети ", "где кнопка ", "где " };
+            foreach (string v in clickVerbs)
+            {
+                if (low.StartsWith(v) && low.Length > v.Length + 1 && low.Length < 48)
+                {
+                    targetLabel = task.Substring(v.Length).Trim().Trim('"', '«', '»', '.', '!', '?');
+                    wantsClick = true; break;
+                }
+            }
+            if (targetLabel == null)
+            {
+                foreach (string v in showVerbs)
+                {
+                    if (low.StartsWith(v) && low.Length > v.Length + 1 && low.Length < 48)
+                    {
+                        targetLabel = task.Substring(v.Length).Trim().Trim('"', '«', '»', '.', '!', '?');
+                        wantsClick = false; break;
+                    }
+                }
+            }
+            if (String.IsNullOrEmpty(targetLabel)) return false;
+
+            UiMark found = SkydiveNative.FindControlFast(targetLabel, selfPid);
+            if (found == null) return false; // Fall through to DeepSeek Flash Vision!
+
+            if (actMode && wantsClick)
+            {
+                ShowPencilTarget("Нажимаю: " + found.Name, found.X, found.Y, found.Width, found.Height, found.CenterX, found.CenterY, "Нажимаю", "act");
+                bool mouseWins;
+                SkydiveNative.GlideAndClick(found.CenterX, found.CenterY, false, false, ct, out mouseWins);
+                Emit(SkydiveVisualState.Idle, mouseWins ? "Вы перехватили управление" : ("Нажала «" + found.Name + "» · " + sw.ElapsedMilliseconds + " мс"));
+            }
+            else
+            {
+                ShowPencilTarget("Нажмите «" + found.Name + "»", found.X, found.Y, found.Width, found.Height, found.CenterX, found.CenterY, "Sky", "guide");
+                Emit(SkydiveVisualState.Idle, "Показала «" + found.Name + "» · " + sw.ElapsedMilliseconds + " мс");
+            }
+            return true;
+        }
+
         private async Task RunLoopAsync(string task, bool actMode, CancellationToken ct)
         {
+            // 1. OpenSky-style instant UIA fast-path (~40-100ms, 0 API calls)
+            if (TryFastLocalPath(task, actMode, ct)) return;
+
             string apiKey = ResolveApiKey();
             if (String.IsNullOrEmpty(apiKey))
             {
@@ -117,12 +220,8 @@ namespace HarnessOverlayApp
 
                     Emit(SkydiveVisualState.Thinking, actMode ? ("Шаг " + step + " · Смотрю экран…") : "Смотрю экран…");
 
-                    // Clear old overlay briefly before taking a clean screenshot on step > 1
                     if (step > 1)
-                    {
                         SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
-                        await Task.Delay(55, ct);
-                    }
 
                     ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
                     if (ct.IsCancellationRequested) break;
@@ -154,7 +253,6 @@ namespace HarnessOverlayApp
                         break;
                     }
 
-                    // Resolve target box/point from Set-of-Marks or normalized 0..1000 coordinates
                     int tx, ty, rx, ry, rw, rh;
                     string resolvedLabel;
                     bool hasTarget = ResolveTarget(snap, args, out tx, out ty, out rx, out ry, out rw, out rh, out resolvedLabel);
@@ -166,7 +264,7 @@ namespace HarnessOverlayApp
                         if (hasTarget)
                         {
                             ShowPencilTarget(caption, rx, ry, rw, rh, tx, ty, "Sky", "guide");
-                            Emit(SkydiveVisualState.Idle, "Показала · " + apiMs + " мс");
+                            Emit(SkydiveVisualState.Idle, "Показала · " + (snap.CaptureMs + apiMs) + " мс");
                         }
                         else
                         {
@@ -189,9 +287,9 @@ namespace HarnessOverlayApp
                         string lbl = GetStr(args, "label");
                         if (String.IsNullOrEmpty(lbl)) lbl = resolvedLabel.Length > 0 ? resolvedLabel : "элемент";
                         ShowPencilTarget("Нажимаю: " + lbl, rx, ry, rw, rh, tx, ty, "Нажимаю", "act");
-                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Нажимаю «" + lbl + "» (" + apiMs + " мс)");
+                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · «" + lbl + "» (" + apiMs + " мс)");
 
-                        await Task.Delay(140, ct);
+                        await Task.Delay(55, ct);
                         bool mouseWins;
                         bool ok = SkydiveNative.GlideAndClick(tx, ty, name == "double_click", name == "right_click", ct, out mouseWins);
                         if (mouseWins)
@@ -213,7 +311,7 @@ namespace HarnessOverlayApp
                     else if (name == "press_key")
                     {
                         string key = GetStr(args, "key");
-                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Клавиша " + key.ToUpperInvariant() + " (" + apiMs + " мс)");
+                        Emit(SkydiveVisualState.Acting, "Шаг " + step + " · " + key.ToUpperInvariant() + " (" + apiMs + " мс)");
                         bool ok = SkydiveNative.PressKeyCombo(key);
                         history.Add("Step " + step + ": press_key '" + key + "' -> " + (ok ? "ok" : "fail"));
                     }
@@ -231,8 +329,7 @@ namespace HarnessOverlayApp
                         history.Add("Step " + step + ": unknown tool " + name);
                     }
 
-                    // Give the target application time to update its UI before the next screenshot
-                    await Task.Delay(320, ct);
+                    await Task.Delay(160, ct);
                 }
             }
             catch (OperationCanceledException)

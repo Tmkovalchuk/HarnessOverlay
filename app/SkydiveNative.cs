@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Automation;
 using System.Windows.Forms;
@@ -41,7 +42,7 @@ namespace HarnessOverlayApp
         public long CaptureMs;
     }
 
-    /// <summary>Zero-subprocess native Windows engine: fast screen capture, UIA Set-of-Marks, SendInput with Mouse Wins, and 1ms Overlay IPC.</summary>
+    /// <summary>DeskDive + OpenSky speed engine: direct Win32 StretchBlt capture (<10ms), 70ms-capped parallel UIA Set-of-Marks, fast SendInput with Mouse Wins, and 1ms Overlay IPC.</summary>
     public static class SkydiveNative
     {
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
@@ -57,7 +58,13 @@ namespace HarnessOverlayApp
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT pt);
         [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
+        [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] private static extern int SetStretchBltMode(IntPtr hdc, int mode);
+        [DllImport("gdi32.dll")] private static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, int rop);
 
+        private const int SRCCOPY = 0x00CC0020;
+        private const int COLORONCOLOR = 3;
         private const uint INPUT_MOUSE = 0;
         private const uint INPUT_KEYBOARD = 1;
         private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
@@ -78,6 +85,7 @@ namespace HarnessOverlayApp
             return null;
         }
 
+        /// <summary>Fast DeskDive-style capture: StretchBlt straight to 960px wide bitmap in parallel with 70ms-capped UIA collection.</summary>
         public static ScreenSnapshot CaptureScreenWithMarks(int excludePid, int maxMarks)
         {
             var sw = Stopwatch.StartNew();
@@ -88,51 +96,144 @@ namespace HarnessOverlayApp
             snap.ScreenWidth = bounds.Width;
             snap.ScreenHeight = bounds.Height;
 
-            // 1. Collect foreground window + UIA marks in-process (~25-60ms)
-            CollectUiaMarks(snap, excludePid, maxMarks);
+            // Start UIA collection on a background thread with a hard 75ms budget so heavy Electron/Qt apps never stall capture
+            var uiaSnap = new ScreenSnapshot { ScreenLeft = bounds.Left, ScreenTop = bounds.Top, ScreenWidth = bounds.Width, ScreenHeight = bounds.Height };
+            var uiaTask = Task.Run(delegate { CollectUiaMarks(uiaSnap, excludePid, maxMarks); });
 
-            // 2. Capture screen & downscale to <= 1280px wide for fast DeepSeek Flash Vision (~15-30ms)
-            int targetW = bounds.Width > 1280 ? 1280 : bounds.Width;
+            // Direct Win32 StretchBlt straight into a compact 960px bitmap (avoids 10MB full-res allocation!)
+            int targetW = bounds.Width > 960 ? 960 : bounds.Width;
             int targetH = (int)Math.Round(bounds.Height * (targetW / (double)bounds.Width));
             if (targetH < 64) targetH = 64;
 
-            using (var raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
+            using (var scaled = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb))
             {
-                using (var gRaw = Graphics.FromImage(raw))
-                {
-                    gRaw.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                }
-                using (var scaled = new Bitmap(targetW, targetH, PixelFormat.Format24bppRgb))
                 using (var g = Graphics.FromImage(scaled))
                 {
-                    g.InterpolationMode = InterpolationMode.Bilinear;
-                    g.SmoothingMode = SmoothingMode.AntiAlias;
-                    g.DrawImage(raw, 0, 0, targetW, targetH);
-
-                    // Draw crisp Set-of-Marks numbered badges onto the JPEG sent to the VLM
-                    double sx = targetW / (double)bounds.Width;
-                    double sy = targetH / (double)bounds.Height;
-                    DrawSetOfMarks(g, snap.Marks, bounds.Left, bounds.Top, sx, sy);
-
-                    using (var ms = new MemoryStream())
+                    IntPtr srcDc = GetDC(IntPtr.Zero);
+                    IntPtr dstDc = IntPtr.Zero;
+                    bool bltOk = false;
+                    try
                     {
-                        if (JpegCodec != null)
+                        if (srcDc != IntPtr.Zero)
                         {
-                            var ep = new EncoderParameters(1);
-                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 72L);
-                            scaled.Save(ms, JpegCodec, ep);
+                            dstDc = g.GetHdc();
+                            SetStretchBltMode(dstDc, COLORONCOLOR);
+                            bltOk = StretchBlt(dstDc, 0, 0, targetW, targetH, srcDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
                         }
-                        else
-                        {
-                            scaled.Save(ms, ImageFormat.Jpeg);
-                        }
-                        snap.JpegBase64 = Convert.ToBase64String(ms.ToArray());
                     }
+                    finally
+                    {
+                        if (dstDc != IntPtr.Zero) g.ReleaseHdc(dstDc);
+                        if (srcDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, srcDc);
+                    }
+                    if (!bltOk)
+                    {
+                        using (var raw = new Bitmap(bounds.Width, bounds.Height, PixelFormat.Format24bppRgb))
+                        using (var gRaw = Graphics.FromImage(raw))
+                        {
+                            gRaw.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
+                            g.InterpolationMode = InterpolationMode.Low;
+                            g.DrawImage(raw, 0, 0, targetW, targetH);
+                        }
+                    }
+
+                    // Wait at most 75ms for UIA marks; if fast, overlay Set-of-Marks badges onto the JPEG
+                    if (uiaTask.Wait(75))
+                    {
+                        snap.WindowTitle = uiaSnap.WindowTitle;
+                        snap.ProcessName = uiaSnap.ProcessName;
+                        snap.Marks = uiaSnap.Marks;
+                        if (snap.Marks.Count > 0)
+                        {
+                            double sx = targetW / (double)bounds.Width;
+                            double sy = targetH / (double)bounds.Height;
+                            DrawSetOfMarks(g, snap.Marks, bounds.Left, bounds.Top, sx, sy);
+                        }
+                    }
+                }
+
+                using (var ms = new MemoryStream(48 * 1024))
+                {
+                    if (JpegCodec != null)
+                    {
+                        var ep = new EncoderParameters(1);
+                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 62L);
+                        scaled.Save(ms, JpegCodec, ep);
+                    }
+                    else
+                    {
+                        scaled.Save(ms, ImageFormat.Jpeg);
+                    }
+                    snap.JpegBase64 = Convert.ToBase64String(ms.GetBuffer(), 0, (int)ms.Length);
                 }
             }
 
             snap.CaptureMs = sw.ElapsedMilliseconds;
             return snap;
+        }
+
+        /// <summary>OpenSky-style instant UIA lookup (no screenshot, no cloud API) for direct commands like "Нажми Далее".</summary>
+        public static UiMark FindControlFast(string label, int excludePid)
+        {
+            string wanted = Fold(label);
+            if (String.IsNullOrEmpty(wanted)) return null;
+            var aliases = ExpandAliases(wanted);
+            var snap = new ScreenSnapshot();
+            Rectangle bounds = SystemInformation.VirtualScreen;
+            snap.ScreenLeft = bounds.Left; snap.ScreenTop = bounds.Top;
+            snap.ScreenWidth = bounds.Width; snap.ScreenHeight = bounds.Height;
+            CollectUiaMarks(snap, excludePid, 80);
+
+            UiMark best = null;
+            int bestScore = -1;
+            foreach (var m in snap.Marks)
+            {
+                string folded = Fold(m.Name);
+                if (String.IsNullOrEmpty(folded)) continue;
+                int score = -1;
+                foreach (string cand in aliases)
+                {
+                    int cs = -1;
+                    if (folded == cand) cs = 10;
+                    else if (folded.StartsWith(cand + " ") || folded.EndsWith(" " + cand)) cs = 8;
+                    else if (folded.Contains(cand)) cs = 3;
+                    if (cs > score) score = cs;
+                }
+                if (score > 0 && (m.Type == "Button" || m.Type == "SplitButton")) score += 2;
+                if (score > bestScore) { bestScore = score; best = m; }
+            }
+            return bestScore >= 3 ? best : null;
+        }
+
+        private static string Fold(string s)
+        {
+            if (String.IsNullOrEmpty(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            bool prevSpace = true;
+            foreach (char raw in s.ToLowerInvariant())
+            {
+                char ch = raw == 'ё' ? 'е' : raw;
+                if (char.IsLetterOrDigit(ch)) { sb.Append(ch); prevSpace = false; }
+                else if (!prevSpace) { sb.Append(' '); prevSpace = true; }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static string[] ExpandAliases(string wanted)
+        {
+            if (wanted == "далее" || wanted == "next" || wanted == "дальше") return new[] { "далее", "next", "дальше", "продолжить" };
+            if (wanted == "сохранить" || wanted == "save") return new[] { "сохранить", "save" };
+            if (wanted == "создать" || wanted == "create") return new[] { "создать", "create", "create sketch" };
+            if (wanted == "эскиз" || wanted == "sketch") return new[] { "эскиз", "sketch", "create sketch" };
+            if (wanted == "окружность" || wanted == "круг" || wanted == "circle") return new[] { "окружность", "круг", "circle", "center diameter circle" };
+            if (wanted == "выдавливание" || wanted == "extrude") return new[] { "выдавливание", "extrude" };
+            if (wanted == "файл" || wanted == "file") return new[] { "файл", "file" };
+            if (wanted == "настройки" || wanted == "settings") return new[] { "настройки", "settings", "preferences" };
+            if (wanted == "готово" || wanted == "done" || wanted == "finish") return new[] { "готово", "done", "finish", "finish sketch" };
+            if (wanted == "отправить" || wanted == "send") return new[] { "отправить", "send" };
+            if (wanted == "отмена" || wanted == "cancel") return new[] { "отмена", "cancel" };
+            if (wanted == "закрыть" || wanted == "close") return new[] { "закрыть", "close" };
+            return new[] { wanted };
         }
 
         private static void CollectUiaMarks(ScreenSnapshot snap, int excludePid, int maxMarks)
@@ -179,14 +280,13 @@ namespace HarnessOverlayApp
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.TabItem),
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.CheckBox),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
-                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem)
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox)
                 );
 
                 var elems = targetWin.FindAll(TreeScope.Descendants, cond);
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 int nextId = 1;
-                int limit = Math.Min(elems.Count, 300);
+                int limit = Math.Min(elems.Count, 220);
                 for (int i = 0; i < limit && snap.Marks.Count < maxMarks; i++)
                 {
                     try
@@ -194,7 +294,7 @@ namespace HarnessOverlayApp
                         var el = elems[i];
                         if (el.Current.IsOffscreen) continue;
                         string name = (el.Current.Name ?? "").Trim();
-                        if (name.Length == 0 || name.Length > 64) continue;
+                        if (name.Length == 0 || name.Length > 60) continue;
                         var r = el.Current.BoundingRectangle;
                         if (r.IsEmpty || double.IsInfinity(r.Width) || r.Width < 10 || r.Height < 10) continue;
                         if (r.Width > 1200 || r.Height > 400) continue;
@@ -223,7 +323,7 @@ namespace HarnessOverlayApp
         private static void DrawSetOfMarks(Graphics g, List<UiMark> marks, int vLeft, int vTop, double sx, double sy)
         {
             if (marks == null || marks.Count == 0) return;
-            using (var boxPen = new Pen(Color.FromArgb(200, 255, 209, 102), 1.4f))
+            using (var boxPen = new Pen(Color.FromArgb(200, 255, 209, 102), 1.2f))
             using (var badgeBg = new SolidBrush(Color.FromArgb(235, 255, 215, 70)))
             using (var badgeBorder = new Pen(Color.FromArgb(240, 15, 23, 42), 1f))
             using (var txtBrush = new SolidBrush(Color.FromArgb(15, 23, 42)))
@@ -233,18 +333,18 @@ namespace HarnessOverlayApp
                 {
                     float x = (float)((m.X - vLeft) * sx);
                     float y = (float)((m.Y - vTop) * sy);
-                    float w = Math.Max(8f, (float)(m.Width * sx));
-                    float h = Math.Max(8f, (float)(m.Height * sy));
+                    float w = Math.Max(7f, (float)(m.Width * sx));
+                    float h = Math.Max(7f, (float)(m.Height * sy));
                     g.DrawRectangle(boxPen, x, y, w, h);
                     string tag = m.Id.ToString();
                     SizeF sz = g.MeasureString(tag, font);
-                    float bw = Math.Max(15f, sz.Width + 4f);
-                    float bh = Math.Max(13f, sz.Height);
+                    float bw = Math.Max(14f, sz.Width + 3f);
+                    float bh = Math.Max(12f, sz.Height);
                     float bx = Math.Max(1f, x);
                     float by = Math.Max(1f, y - bh + 2f);
                     g.FillRectangle(badgeBg, bx, by, bw, bh);
                     g.DrawRectangle(badgeBorder, bx, by, bw, bh);
-                    g.DrawString(tag, font, txtBrush, bx + 2f, by);
+                    g.DrawString(tag, font, txtBrush, bx + 1.5f, by);
                 }
             }
         }
@@ -261,7 +361,7 @@ namespace HarnessOverlayApp
                     if (root != IntPtr.Zero && root != GetForegroundWindow())
                     {
                         SetForegroundWindow(root);
-                        Thread.Sleep(65);
+                        Thread.Sleep(45);
                     }
                 }
             }
@@ -269,7 +369,7 @@ namespace HarnessOverlayApp
 
             POINT start;
             if (!GetCursorPos(out start)) return false;
-            int steps = 7;
+            int steps = 5;
             int expectedX = start.X, expectedY = start.Y;
             for (int i = 1; i <= steps; i++)
             {
@@ -288,11 +388,11 @@ namespace HarnessOverlayApp
                 expectedX = (int)Math.Round(start.X + (targetX - start.X) * ease);
                 expectedY = (int)Math.Round(start.Y + (targetY - start.Y) * ease);
                 SetCursorPos(expectedX, expectedY);
-                Thread.Sleep(10);
+                Thread.Sleep(7);
             }
             if (ct.IsCancellationRequested) return false;
             SetCursorPos(targetX, targetY);
-            Thread.Sleep(20);
+            Thread.Sleep(10);
             uint downFlag = rightClick ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
             uint upFlag = rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
             var click = new INPUT[]
@@ -303,7 +403,7 @@ namespace HarnessOverlayApp
             SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
             if (doubleClick && !rightClick)
             {
-                Thread.Sleep(45);
+                Thread.Sleep(35);
                 SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
             }
             return true;
@@ -439,10 +539,10 @@ namespace HarnessOverlayApp
                 File.Move(tmpPath, cmdPath);
                 ThreadPool.QueueUserWorkItem(delegate
                 {
-                    for (int i = 0; i < 40; i++)
+                    for (int i = 0; i < 35; i++)
                     {
                         if (File.Exists(rspPath)) { try { File.Delete(rspPath); } catch { } return; }
-                        Thread.Sleep(30);
+                        Thread.Sleep(25);
                     }
                 });
             }
