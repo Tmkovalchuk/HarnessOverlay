@@ -749,7 +749,22 @@ namespace HarnessOverlayApp
             trayMenu.ShowImageMargin = false;
             trayMenu.Items.Add("Открыть панель").Click += delegate { ShowPanel(); };
             trayMenu.Items.Add("Показать / скрыть Skydive HUD").Click += delegate { ToggleSkydivePill(); };
+            trayMenu.Items.Add("Вечный присмотр (Проверяй мои действия)").Click += delegate
+            {
+                skydiveMode = SkydiveRunMode.Watch;
+                if (skydivePill != null && !skydivePill.IsDisposed) { skydivePill.SetMode(SkydiveRunMode.Watch); skydivePill.Show(); skydivePill.TopMost = true; }
+                if (skydiveAgent != null) skydiveAgent.StartTask("Присматривай за моими действиями, предупреждай об ошибках и подсказывай лучший следующий шаг", SkydiveRunMode.Watch);
+            };
             trayMenu.Items.Add("Запустить DeepSeek Harness (Computer-Use)").Click += delegate { if (skydiveAgent != null) skydiveAgent.LaunchDeepSeekHarness(); };
+            var autoStartItem = new ToolStripMenuItem("Автозапуск с Windows");
+            autoStartItem.Checked = IsAutoStartEnabled();
+            autoStartItem.Click += delegate
+            {
+                bool next = !IsAutoStartEnabled();
+                SetAutoStart(next);
+                autoStartItem.Checked = IsAutoStartEnabled();
+            };
+            trayMenu.Items.Add(autoStartItem);
             trayMenu.Items.Add("Скрыть все подсказки").Click += async delegate { await ClearOverlayAsync(); };
             trayMenu.Items.Add("Стоп (Kill Switch)").Click += delegate { TriggerKillSwitch(); };
             trayMenu.Items.Add("Открыть лог (skydive.log)").Click += delegate
@@ -1135,6 +1150,33 @@ namespace HarnessOverlayApp
         }
 
         // ---------- window, hotkeys, tray ----------
+        private const string AutoStartRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string AutoStartValueName = "HarnessOverlaySkydive";
+
+        private static bool IsAutoStartEnabled()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AutoStartRegKey, false))
+                    return key != null && key.GetValue(AutoStartValueName) != null;
+            }
+            catch { return false; }
+        }
+
+        private static void SetAutoStart(bool enable)
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(AutoStartRegKey, true))
+                {
+                    if (key == null) return;
+                    if (enable) key.SetValue(AutoStartValueName, "\"" + Application.ExecutablePath + "\"");
+                    else key.DeleteValue(AutoStartValueName, false);
+                }
+            }
+            catch { }
+        }
+
         private void ShowPanel()
         {
             if (closing || IsDisposed) return;

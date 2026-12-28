@@ -149,7 +149,7 @@ namespace HarnessOverlayApp
 
         private async Task RunWatchLoopAsync(string goal, CancellationToken ct)
         {
-            Log("WATCH start goal=\"" + goal.Replace("\"", "'") + "\"");
+            Log("WATCH-FOREVER start goal=\"" + goal.Replace("\"", "'") + "\"");
             string apiKey = ResolveApiKey();
             if (String.IsNullOrEmpty(apiKey))
             {
@@ -159,16 +159,18 @@ namespace HarnessOverlayApp
 
             var watchHistory = new List<string>();
             int checkNum = 0;
+            int consecutiveMistakes = 0;
             try
             {
                 SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", true }, { "mode", "listening" } }, bridge);
                 var screenRect = System.Windows.Forms.SystemInformation.VirtualScreen;
                 byte[] lastFp = null;
 
-                while (!ct.IsCancellationRequested && checkNum < 40)
+                // Runs forever under DeepSeek Harness Computer-Use supervision until user hits Stop or double-Esc
+                while (!ct.IsCancellationRequested)
                 {
                     checkNum++;
-                    Emit(SkydiveVisualState.Thinking, checkNum == 1 ? "Проверяю экран…" : ("Проверяю ваш шаг " + (checkNum - 1) + "…"));
+                    Emit(SkydiveVisualState.Thinking, checkNum == 1 ? "Проверяю экран…" : ("Присмотр · проверка #" + checkNum + "…"));
 
                     if (checkNum > 1)
                     {
@@ -178,15 +180,27 @@ namespace HarnessOverlayApp
 
                     ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
                     var sw = Stopwatch.StartNew();
-                    ToolCallResult call = await CallDeepSeekWatchAsync(apiKey, goal, snap, watchHistory, checkNum, ct);
+                    ToolCallResult call = null;
+                    try
+                    {
+                        call = await CallDeepSeekWatchAsync(apiKey, goal, snap, watchHistory, checkNum, ct);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception netEx)
+                    {
+                        Log("WATCH transient net error: " + netEx.Message + " -> retrying in 2s");
+                        Emit(SkydiveVisualState.Listening, "Связь восстановлена · продолжаю присмотр…");
+                        await Task.Delay(2000, ct);
+                        continue;
+                    }
                     long apiMs = sw.ElapsedMilliseconds;
                     if (ct.IsCancellationRequested) break;
 
                     if (call == null || !String.IsNullOrEmpty(call.Error))
                     {
-                        Log("WATCH check " + checkNum + " error=" + (call != null ? call.Error : "null"));
-                        Emit(SkydiveVisualState.Error, call != null && !String.IsNullOrEmpty(call.Error) ? call.Error : "Ошибка проверки");
-                        break;
+                        Log("WATCH check " + checkNum + " transient error=" + (call != null ? call.Error : "null") + " -> continuing");
+                        await Task.Delay(1800, ct);
+                        continue;
                     }
 
                     var args = call.Args ?? new Dictionary<string, object>();
@@ -201,26 +215,44 @@ namespace HarnessOverlayApp
 
                     if (status == "done")
                     {
-                        string doneMsg = String.IsNullOrEmpty(feedback) ? "✓ Задача выполнена!" : ("✓ " + feedback);
+                        consecutiveMistakes = 0;
+                        string doneMsg = String.IsNullOrEmpty(feedback) ? "✓ Готово! Продолжаю присматривать." : ("✓ " + feedback + "\nПродолжаю присматривать…");
                         ShowPlainCard(doneMsg);
-                        Emit(SkydiveVisualState.Idle, "✓ Проверено · готово (" + apiMs + " мс)");
-                        Log("WATCH done: " + feedback);
-                        break;
+                        Emit(SkydiveVisualState.Listening, "✓ Готово · вечный присмотр активен (" + apiMs + " мс)");
+                        Log("WATCH milestone done (staying alive forever): " + feedback);
+                    }
+                    else
+                    {
+                        if (status == "mistake") consecutiveMistakes++; else consecutiveMistakes = 0;
+
+                        // Escalate to DeepSeek Harness CLI advisor if user hits 2 mistakes in a row
+                        string harnessTip = "";
+                        if (consecutiveMistakes >= 2)
+                        {
+                            harnessTip = QueryHarnessSupervisorQuick(goal, snap.WindowTitle, feedback);
+                            if (!String.IsNullOrEmpty(harnessTip))
+                            {
+                                Log("WATCH HARNESS-SUPERVISOR tip: " + harnessTip);
+                                consecutiveMistakes = 0;
+                            }
+                        }
+
+                        string prefix = (status == "mistake") ? "⚠ " : "✓ ";
+                        string cardText = prefix + (String.IsNullOrEmpty(feedback) ? "Продолжайте" : feedback);
+                        if (!String.IsNullOrEmpty(nextLabel)) cardText += "\n→ " + nextLabel;
+                        if (!String.IsNullOrEmpty(harnessTip)) cardText += "\n[Harness] " + harnessTip;
+
+                        if (hasTarget)
+                            ShowPencilTarget(cardText, rx, ry, rw, rh, tx, ty, status == "mistake" ? "Ошибка" : "Сюда", status == "mistake" ? "act" : "guide");
+                        else
+                            ShowPlainCard(cardText);
+
+                        watchHistory.Add("Check " + checkNum + " (" + status + "): " + feedback + (String.IsNullOrEmpty(nextLabel) ? "" : " | Next: " + nextLabel));
+                        if (watchHistory.Count > 12) watchHistory.RemoveAt(0);
+                        Emit(SkydiveVisualState.Listening, (status == "mistake" ? "⚠ Поправьте · " : "✓ Верно · присматриваю (") + apiMs + " мс)");
                     }
 
-                    string prefix = (status == "mistake") ? "⚠ " : "✓ ";
-                    string cardText = prefix + (String.IsNullOrEmpty(feedback) ? "Продолжайте" : feedback);
-                    if (!String.IsNullOrEmpty(nextLabel)) cardText += "\n→ " + nextLabel;
-
-                    if (hasTarget)
-                        ShowPencilTarget(cardText, rx, ry, rw, rh, tx, ty, status == "mistake" ? "Ошибка" : "Сюда", status == "mistake" ? "act" : "guide");
-                    else
-                        ShowPlainCard(cardText);
-
-                    watchHistory.Add("Check " + checkNum + " (" + status + "): " + feedback + (String.IsNullOrEmpty(nextLabel) ? "" : " | Next: " + nextLabel));
-                    Emit(SkydiveVisualState.Listening, (status == "mistake" ? "⚠ Поправьте · " : "✓ Верно · жду ваш шаг (") + apiMs + " мс)");
-
-                    // Capture baseline AFTER our overlay is drawn, then silently watch for the user's next real action (diff >= 0.75%)
+                    // Capture baseline AFTER our overlay is drawn, then silently watch forever for the user's next real action (diff >= 0.75%)
                     await Task.Delay(250, ct);
                     lastFp = SkydiveNative.CaptureTinyFingerprint(screenRect);
                     while (!ct.IsCancellationRequested)
@@ -231,7 +263,7 @@ namespace HarnessOverlayApp
                         if (diff >= 0.75)
                         {
                             Log(String.Format("WATCH user action detected diff={0:0.00}%", diff));
-                            await Task.Delay(320, ct); // let UI settle after user click/typing
+                            await Task.Delay(300, ct);
                             break;
                         }
                     }
@@ -240,17 +272,64 @@ namespace HarnessOverlayApp
             catch (OperationCanceledException)
             {
                 Log("WATCH cancelled");
-                Emit(SkydiveVisualState.Idle, "Проверка остановлена");
+                Emit(SkydiveVisualState.Idle, "Присмотр остановлен");
             }
             catch (Exception ex)
             {
                 Log("WATCH EXCEPTION " + ex.Message);
-                Emit(SkydiveVisualState.Error, "Ошибка проверки: " + ex.Message);
+                Emit(SkydiveVisualState.Error, "Ошибка присмотра: " + ex.Message);
             }
             finally
             {
                 SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", false }, { "mode", "idle" } }, null);
             }
+        }
+
+        private string QueryHarnessSupervisorQuick(string goal, string windowTitle, string lastIssue)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = "/d /s /c dsh headless --approval-policy never --json -",
+                    WorkingDirectory = projectRoot,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string prompt = "Ты супервизор DeepSeek Harness Computer-Use. Пользователь делает: «" + goal + "» в окне «" + (windowTitle ?? "") + "». Возникла ошибка: «" + lastIssue + "». Дай 1 короткий совет (до 15 слов, без Markdown), как исправить.\n";
+                    byte[] bytes = new UTF8Encoding(false).GetBytes(prompt);
+                    p.StandardInput.BaseStream.Write(bytes, 0, bytes.Length);
+                    p.StandardInput.BaseStream.Flush();
+                    p.StandardInput.Close();
+                    if (!p.WaitForExit(9000)) { try { p.Kill(); } catch { } return ""; }
+                    string outText = p.StandardOutput.ReadToEnd();
+                    var ser = new JavaScriptSerializer();
+                    string best = "";
+                    foreach (string raw in outText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        try
+                        {
+                            var ev = ser.Deserialize<Dictionary<string, object>>(raw);
+                            if (ev != null && ev.ContainsKey("type") && ev.ContainsKey("text"))
+                            {
+                                string tp = Convert.ToString(ev["type"]);
+                                if (tp == "final" || tp == "text") best = Convert.ToString(ev["text"]);
+                            }
+                        }
+                        catch { }
+                    }
+                    best = (best ?? "").Replace("*", "").Replace("`", "").Trim();
+                    return best.Length > 140 ? best.Substring(0, 137) + "…" : best;
+                }
+            }
+            catch { return ""; }
         }
 
         private async Task<ToolCallResult> CallDeepSeekWatchAsync(string apiKey, string goal, ScreenSnapshot snap, List<string> history, int checkNum, CancellationToken ct)
