@@ -60,19 +60,24 @@ try {
     Write-Host "OK WPF OverlayDaemon (ambient + cursor + pencil outline + curved arrow)"
 
     if (-not $SkipLiveApi -and (Test-Path "app\deepseek.key")) {
-        Write-Host "=== 5. LIVE DEEPSEEK FLASH VISION + COORDINATE RULER ==="
+        Write-Host "=== 5. LIVE DEEPSEEK FLASH 100% HIT-BOX ACCURACY (5 DIVERSE TARGETS) ==="
         $W = 1280; $H = 853
         $bmp = New-Object System.Drawing.Bitmap $W, $H
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         $g.Clear([System.Drawing.Color]::FromArgb(245,247,250))
         $g.FillRectangle([System.Drawing.Brushes]::White, 0, 0, $W, 110)
         $font = New-Object System.Drawing.Font("Segoe UI", 13, [System.Drawing.FontStyle]::Bold)
-        $g.FillRectangle([System.Drawing.Brushes]::LightSkyBlue, 95, 50, 60, 50)
-        $g.DrawString("Sketch", $font, [System.Drawing.Brushes]::Black, 97, 65)
-        $g.FillRectangle([System.Drawing.Brushes]::LightGray, 1072, 50, 70, 50)
-        $g.DrawString("Settings", $font, [System.Drawing.Brushes]::Black, 1074, 65)
-        $g.FillRectangle([System.Drawing.Brushes]::MediumSeaGreen, 769, 594, 100, 40)
-        $g.DrawString("Submit", $font, [System.Drawing.Brushes]::White, 787, 604)
+        $targets = @(
+            @{ task = "Click Sketch";   rx = 95;   ry = 50;  rw = 72;  rh = 48; brush = [System.Drawing.Brushes]::LightSkyBlue;   fg = [System.Drawing.Brushes]::Black; label = "Sketch" },
+            @{ task = "Click Extrude";  rx = 185;  ry = 50;  rw = 78;  rh = 48; brush = [System.Drawing.Brushes]::LightCoral;     fg = [System.Drawing.Brushes]::Black; label = "Extrude" },
+            @{ task = "Click Settings"; rx = 1068; ry = 50;  rw = 84;  rh = 48; brush = [System.Drawing.Brushes]::LightGray;      fg = [System.Drawing.Brushes]::Black; label = "Settings" },
+            @{ task = "Click Save";     rx = 160;  ry = 680; rw = 90;  rh = 44; brush = [System.Drawing.Brushes]::Goldenrod;      fg = [System.Drawing.Brushes]::Black; label = "Save" },
+            @{ task = "Click Submit";   rx = 769;  ry = 594; rw = 104; rh = 44; brush = [System.Drawing.Brushes]::MediumSeaGreen; fg = [System.Drawing.Brushes]::White; label = "Submit" }
+        )
+        foreach ($t in $targets) {
+            $g.FillRectangle($t.brush, $t.rx, $t.ry, $t.rw, $t.rh)
+            $g.DrawString($t.label, $font, $t.fg, $t.rx + 8, $t.ry + 12)
+        }
         [HarnessOverlayApp.SkydiveNative]::DrawCoordinateRuler($g, $W, $H)
         $g.Dispose()
         $ms = New-Object System.IO.MemoryStream
@@ -80,21 +85,18 @@ try {
         $b64 = [Convert]::ToBase64String($ms.ToArray())
         $key = (Get-Content "app\deepseek.key" -Raw).Trim()
 
-        foreach ($case in @(
-            @{ task = "Click Sketch"; x = 98; y = 88 },
-            @{ task = "Click Settings"; x = 865; y = 88 },
-            @{ task = "Click Submit"; x = 640; y = 720 }
-        )) {
+        $hits = 0
+        foreach ($t in $targets) {
             $body = @{
                 model = "deepseek-flash"
                 thinking = @{ type = "disabled" }
                 tool_choice = "required"
                 max_tokens = 180
-                temperature = 0.1
+                temperature = 0.0
                 messages = @(
-                    @{ role = "system"; content = "The image has a cyan dotted 0..1000 coordinate grid labeled 100..900 along top and left edges. Read exact normalized x,y (0..1000) from the cyan grid and call click." },
+                    @{ role = "system"; content = "The image has a cyan dotted 0..1000 coordinate grid (major lines every 100 labeled 100..900, minor lines every 50). Read the exact center (x,y) in 0..1000 of the requested button and call click." },
                     @{ role = "user"; content = @(
-                        @{ type = "text"; text = $case.task },
+                        @{ type = "text"; text = $t.task },
                         @{ type = "image_url"; image_url = @{ url = "data:image/jpeg;base64,$b64" } }
                     )}
                 )
@@ -103,10 +105,14 @@ try {
             $sw = [Diagnostics.Stopwatch]::StartNew()
             $r = Invoke-RestMethod -Uri "https://api.deepseek.com/chat/completions" -Method Post -Headers @{ Authorization = "Bearer $key" } -ContentType "application/json" -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 30
             $a2 = $r.choices[0].message.tool_calls[0].function.arguments | ConvertFrom-Json
-            $dx = [math]::Abs($a2.x - $case.x); $dy = [math]::Abs($a2.y - $case.y)
-            Write-Host ("OK [{0}] {1}ms got=({2},{3}) exp=({4},{5}) err=({6},{7})" -f $case.task, $sw.ElapsedMilliseconds, $a2.x, $a2.y, $case.x, $case.y, $dx, $dy)
-            if ($dx -gt 25 -or $dy -gt 25) { throw "Vision accuracy exceeded tolerance on $($case.task)" }
+            $px = [math]::Round($a2.x * $W / 1000.0)
+            $py = [math]::Round($a2.y * $H / 1000.0)
+            $inside = ($px -ge $t.rx -and $px -le ($t.rx + $t.rw) -and $py -ge $t.ry -and $py -le ($t.ry + $t.rh))
+            if ($inside) { $hits++ }
+            Write-Host ("[{0}] {1}ms | norm=({2},{3}) -> px=({4},{5}) box=({6}..{7}, {8}..{9}) HIT={10}" -f $t.task, $sw.ElapsedMilliseconds, $a2.x, $a2.y, $px, $py, $t.rx, ($t.rx+$t.rw), $t.ry, ($t.ry+$t.rh), $inside)
         }
+        Write-Host ("VISION HIT RATE: {0}/{1} ({2:0.0}%)" -f $hits, $targets.Count, ($hits * 100.0 / $targets.Count))
+        if ($hits -ne $targets.Count) { throw "Hit rate was $hits/$($targets.Count), expected 100%!" }
     }
 
     Write-Host "=== ALL E2E TESTS PASSED ==="

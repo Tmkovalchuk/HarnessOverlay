@@ -182,6 +182,23 @@ namespace HarnessOverlayApp
                 Emit(SkydiveVisualState.Idle, "Очищено · " + sw.ElapsedMilliseconds + " мс");
                 return true;
             }
+            if (actMode && (low.StartsWith("переключись на ") || low.StartsWith("переключи на ") || low.StartsWith("открой окно ")))
+            {
+                string appKw = low.Substring(low.LastIndexOf(' ') + 1).Trim('.', '!', '?');
+                if (appKw == "хром" || appKw == "браузер") appKw = "chrome";
+                else if (appKw == "эдж") appKw = "msedge";
+                else if (appKw == "фьюжн" || appKw == "фьюжен") appKw = "fusion";
+                else if (appKw == "блокнот") appKw = "notepad";
+                else if (appKw == "проводник") appKw = "explorer";
+                else if (appKw == "телеграм" || appKw == "телегу") appKw = "telegram";
+                else if (appKw == "эксель") appKw = "excel";
+                else if (appKw == "ворд") appKw = "winword";
+                if (SkydiveNative.SwitchToAppWindow(appKw, selfPid))
+                {
+                    Emit(SkydiveVisualState.Idle, "Переключила на " + appKw + " · " + sw.ElapsedMilliseconds + " мс");
+                    return true;
+                }
+            }
             if (actMode && (low.StartsWith("напечатай ") || low.StartsWith("введи ")))
             {
                 string payload = task.Substring(task.IndexOf(' ') + 1).Trim().Trim('"', '«', '»');
@@ -349,7 +366,7 @@ namespace HarnessOverlayApp
                     if (step > 1)
                     {
                         SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
-                        await Task.Delay(45, ct);
+                        await Task.Delay(25, ct);
                     }
 
                     ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
@@ -459,7 +476,7 @@ namespace HarnessOverlayApp
                         ShowPencilTarget("Нажимаю: " + lbl, rx, ry, rw, rh, tx, ty, "Нажимаю", "act");
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · «" + lbl + "» (" + apiMs + " мс)");
 
-                        await Task.Delay(55, ct);
+                        await Task.Delay(25, ct);
                         var vBounds = new System.Drawing.Rectangle(snap.ScreenLeft, snap.ScreenTop, snap.ScreenWidth, snap.ScreenHeight);
                         byte[] beforeClickFp = SkydiveNative.CaptureTinyFingerprint(vBounds);
                         bool mouseWins;
@@ -470,8 +487,8 @@ namespace HarnessOverlayApp
                             Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью");
                             break;
                         }
-                        // Fast 5ms visual self-verification comparing screen right before click vs right after click (overlay already present in both!)
-                        await Task.Delay(110, ct);
+                        // Fast 5ms visual self-verification comparing screen right before click vs right after click
+                        await Task.Delay(70, ct);
                         double diff = SkydiveNative.ComputeDiffPercent(beforeClickFp, SkydiveNative.CaptureTinyFingerprint(vBounds));
                         if (ok && diff >= 0.0 && diff < 0.25)
                         {
@@ -480,7 +497,7 @@ namespace HarnessOverlayApp
                             SkydiveNative.FocusExternalWindow(selfPid);
                             ok = SkydiveNative.GlideAndClick(tx, ty, name == "double_click", name == "right_click", ct, out mouseWins);
                             if (mouseWins) { Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью"); break; }
-                            await Task.Delay(110, ct);
+                            await Task.Delay(70, ct);
                             diff = SkydiveNative.ComputeDiffPercent(beforeClickFp, SkydiveNative.CaptureTinyFingerprint(vBounds));
                         }
                         bool verified = diff < 0.0 || diff >= 0.25;
@@ -576,7 +593,7 @@ namespace HarnessOverlayApp
                         history.Add("Step " + step + ": unknown tool " + name);
                     }
 
-                    await Task.Delay(160, ct);
+                    await Task.Delay(85, ct);
                 }
             }
             catch (OperationCanceledException)
@@ -656,6 +673,29 @@ namespace HarnessOverlayApp
                     ty = snap.ScreenTop + ny;
                 }
                 else return false;
+
+                // Precision UIA Center-Snap: if raw visual (tx, ty) lands inside or within 16px of a real UIA control, snap to its exact center!
+                if (snap.Marks != null && snap.Marks.Count > 0)
+                {
+                    UiMark snapped = null;
+                    int bestDist = int.MaxValue;
+                    foreach (var m in snap.Marks)
+                    {
+                        if (tx >= m.X - 16 && tx <= m.X + m.Width + 16 && ty >= m.Y - 16 && ty <= m.Y + m.Height + 16)
+                        {
+                            int dist = Math.Abs(tx - m.CenterX) + Math.Abs(ty - m.CenterY);
+                            if (dist < bestDist) { bestDist = dist; snapped = m; }
+                        }
+                    }
+                    if (snapped != null)
+                    {
+                        rx = snapped.X; ry = snapped.Y; rw = Math.Max(16, snapped.Width); rh = Math.Max(16, snapped.Height);
+                        tx = snapped.CenterX; ty = snapped.CenterY;
+                        label = snapped.Name;
+                        return true;
+                    }
+                }
+
                 int nw = GetInt(args, "width", 0);
                 int nh = GetInt(args, "height", 0);
                 rw = nw > 5 ? (int)Math.Round(nw * snap.ScreenWidth / 1000.0) : 76;
