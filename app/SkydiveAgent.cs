@@ -20,6 +20,9 @@ namespace HarnessOverlayApp
         private const int MaxSteps = 10;
 
         private readonly string projectRoot;
+        private readonly string logPath;
+        private readonly string debugShotPath;
+        private readonly object logGate = new object();
         private readonly OverlayBridge bridge;
         private readonly int selfPid;
         private readonly HttpClient http;
@@ -31,8 +34,11 @@ namespace HarnessOverlayApp
         public SkydiveAgent(string root, OverlayBridge overlayBridge)
         {
             projectRoot = root;
+            logPath = Path.Combine(root, "skydive.log");
+            debugShotPath = Path.Combine(root, "skydive-last-step.jpg");
             bridge = overlayBridge;
             selfPid = Process.GetCurrentProcess().Id;
+            Log("=== SkydiveAgent started pid=" + selfPid + " model=" + ModelId + " ===");
             try
             {
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
@@ -110,6 +116,50 @@ namespace HarnessOverlayApp
                 activeCts = cts;
             }
             Task.Run(async delegate { await RunLoopAsync(task.Trim(), actMode, cts.Token); });
+        }
+
+        private void Log(string line)
+        {
+            lock (logGate)
+            {
+                try
+                {
+                    if (File.Exists(logPath) && new FileInfo(logPath).Length > 512 * 1024)
+                        File.WriteAllText(logPath, "", new UTF8Encoding(false));
+                    string stamped = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + line + Environment.NewLine;
+                    File.AppendAllText(logPath, stamped, new UTF8Encoding(false));
+                }
+                catch { }
+            }
+        }
+
+        private void SaveDebugShot(ScreenSnapshot snap, int tx, int ty, bool hasTarget)
+        {
+            try
+            {
+                if (snap == null || String.IsNullOrEmpty(snap.JpegBase64)) return;
+                byte[] bytes = Convert.FromBase64String(snap.JpegBase64);
+                using (var ms = new MemoryStream(bytes))
+                using (var bmp = new System.Drawing.Bitmap(ms))
+                {
+                    if (hasTarget && snap.ScreenWidth > 0 && snap.ScreenHeight > 0)
+                    {
+                        using (var g = System.Drawing.Graphics.FromImage(bmp))
+                        {
+                            float cx = (float)((tx - snap.ScreenLeft) * (bmp.Width / (double)snap.ScreenWidth));
+                            float cy = (float)((ty - snap.ScreenTop) * (bmp.Height / (double)snap.ScreenHeight));
+                            using (var pen = new System.Drawing.Pen(System.Drawing.Color.Red, 3f))
+                            {
+                                g.DrawEllipse(pen, cx - 14, cy - 14, 28, 28);
+                                g.DrawLine(pen, cx - 22, cy, cx + 22, cy);
+                                g.DrawLine(pen, cx, cy - 22, cx, cy + 22);
+                            }
+                        }
+                    }
+                    bmp.Save(debugShotPath, System.Drawing.Imaging.ImageFormat.Jpeg);
+                }
+            }
+            catch { }
         }
 
         private void Emit(SkydiveVisualState state, string msg)
@@ -197,12 +247,18 @@ namespace HarnessOverlayApp
 
         private async Task RunLoopAsync(string task, bool actMode, CancellationToken ct)
         {
+            Log("TASK start mode=" + (actMode ? "ACT" : "GUIDE") + " text=\"" + task.Replace("\"", "'") + "\"");
             // 1. OpenSky-style instant UIA fast-path (~40-100ms, 0 API calls)
-            if (TryFastLocalPath(task, actMode, ct)) return;
+            if (TryFastLocalPath(task, actMode, ct))
+            {
+                Log("TASK handled by local UIA fast-path");
+                return;
+            }
 
             string apiKey = ResolveApiKey();
             if (String.IsNullOrEmpty(apiKey))
             {
+                Log("ERROR missing API key");
                 Emit(SkydiveVisualState.Error, "Не задан DEEPSEEK_API_KEY");
                 return;
             }
@@ -224,6 +280,10 @@ namespace HarnessOverlayApp
                         SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
 
                     ScreenSnapshot snap = SkydiveNative.CaptureScreenWithMarks(selfPid, 36);
+                    Log(String.Format("STEP {0} capture={1}ms screen={2}x{3}@{4},{5} win=\"{6}\" proc={7} marks={8} jpegKB={9:0.0}",
+                        step, snap.CaptureMs, snap.ScreenWidth, snap.ScreenHeight, snap.ScreenLeft, snap.ScreenTop,
+                        (snap.WindowTitle ?? "").Replace("\"", "'"), snap.ProcessName ?? "", snap.Marks.Count,
+                        (snap.JpegBase64 != null ? snap.JpegBase64.Length / 1024.0 : 0)));
                     if (ct.IsCancellationRequested) break;
 
                     var sw = Stopwatch.StartNew();
@@ -233,22 +293,26 @@ namespace HarnessOverlayApp
 
                     if (call == null)
                     {
+                        Log("STEP " + step + " ERROR null call after " + apiMs + "ms");
                         Emit(SkydiveVisualState.Error, "Нет ответа от DeepSeek Flash");
                         break;
                     }
                     if (!String.IsNullOrEmpty(call.Error))
                     {
+                        Log("STEP " + step + " ERROR " + call.Error + " (" + apiMs + "ms)");
                         Emit(SkydiveVisualState.Error, call.Error);
                         break;
                     }
 
                     string name = call.Name ?? "";
                     var args = call.Args ?? new Dictionary<string, object>();
+                    Log("STEP " + step + " API=" + apiMs + "ms tool=" + name + " args=" + (call.RawArgs ?? "{}"));
 
                     if (name == "done")
                     {
                         string summary = GetStr(args, "summary");
                         if (String.IsNullOrEmpty(summary)) summary = "Готово";
+                        Log("TASK done: " + summary);
                         Emit(SkydiveVisualState.Idle, summary + " (" + apiMs + " мс)");
                         break;
                     }
@@ -256,6 +320,9 @@ namespace HarnessOverlayApp
                     int tx, ty, rx, ry, rw, rh;
                     string resolvedLabel;
                     bool hasTarget = ResolveTarget(snap, args, out tx, out ty, out rx, out ry, out rw, out rh, out resolvedLabel);
+                    Log(String.Format("STEP {0} resolved hasTarget={1} pt=({2},{3}) rect=({4},{5},{6}x{7}) label=\"{8}\"",
+                        step, hasTarget, tx, ty, rx, ry, rw, rh, resolvedLabel));
+                    SaveDebugShot(snap, tx, ty, hasTarget);
 
                     if (!actMode || name == "highlight")
                     {
@@ -294,9 +361,11 @@ namespace HarnessOverlayApp
                         bool ok = SkydiveNative.GlideAndClick(tx, ty, name == "double_click", name == "right_click", ct, out mouseWins);
                         if (mouseWins)
                         {
+                            Log("STEP " + step + " ABORT mouseWins=true");
                             Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью");
                             break;
                         }
+                        Log("STEP " + step + " EXEC " + name + " ok=" + ok);
                         history.Add("Step " + step + ": " + name + " '" + lbl + "' at (" + tx + "," + ty + ") -> " + (ok ? "ok" : "cancelled"));
                         if (!ok) break;
                     }
@@ -334,10 +403,12 @@ namespace HarnessOverlayApp
             }
             catch (OperationCanceledException)
             {
+                Log("TASK cancelled");
                 Emit(SkydiveVisualState.Idle, "Остановлено");
             }
             catch (Exception ex)
             {
+                Log("TASK EXCEPTION " + ex.GetType().Name + ": " + ex.Message);
                 Emit(SkydiveVisualState.Error, "Ошибка: " + ex.Message);
             }
             finally
@@ -415,6 +486,7 @@ namespace HarnessOverlayApp
         {
             public string Name;
             public Dictionary<string, object> Args;
+            public string RawArgs;
             public string Error;
         }
 
@@ -505,7 +577,7 @@ namespace HarnessOverlayApp
                     string fnArgsRaw = fn != null && fn.ContainsKey("arguments") ? Convert.ToString(fn["arguments"]) : "{}";
                     Dictionary<string, object> parsedArgs = null;
                     try { parsedArgs = ser.Deserialize<Dictionary<string, object>>(fnArgsRaw); } catch { parsedArgs = new Dictionary<string, object>(); }
-                    return new ToolCallResult { Name = fnName, Args = parsedArgs ?? new Dictionary<string, object>() };
+                    return new ToolCallResult { Name = fnName, Args = parsedArgs ?? new Dictionary<string, object>(), RawArgs = fnArgsRaw };
                 }
             }
         }

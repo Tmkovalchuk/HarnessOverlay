@@ -7,6 +7,8 @@ __pycache__/
 *.pyc
 *.key
 app/deepseek.key
+skydive.log
+skydive-last-step.jpg
 
 # Local proof screenshots contain desktop/chat context; keep them out of the public repository.
 docs/next-button-proof.png

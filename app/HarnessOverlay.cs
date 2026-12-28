@@ -740,6 +740,16 @@ namespace HarnessOverlayApp
             trayMenu.Items.Add("Показать / скрыть Skydive HUD").Click += delegate { ToggleSkydivePill(); };
             trayMenu.Items.Add("Скрыть все подсказки").Click += async delegate { await ClearOverlayAsync(); };
             trayMenu.Items.Add("Стоп (Kill Switch)").Click += delegate { TriggerKillSwitch(); };
+            trayMenu.Items.Add("Открыть лог (skydive.log)").Click += delegate
+            {
+                try
+                {
+                    string lp = Path.Combine(projectRoot, "skydive.log");
+                    if (!File.Exists(lp)) File.WriteAllText(lp, "Лог пока пуст.\r\n");
+                    System.Diagnostics.Process.Start("notepad.exe", lp);
+                }
+                catch { }
+            };
             trayMenu.Items.Add(new ToolStripSeparator());
             trayMenu.Items.Add("Выход").Click += delegate { Close(); };
             tray = new NotifyIcon();

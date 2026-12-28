@@ -51,6 +51,10 @@ namespace HarnessOverlayApp
         [StructLayout(LayoutKind.Explicit)] public struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
 
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+        [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
         [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
@@ -64,7 +68,8 @@ namespace HarnessOverlayApp
         [DllImport("gdi32.dll")] private static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, int rop);
 
         private const int SRCCOPY = 0x00CC0020;
-        private const int COLORONCOLOR = 3;
+        private const int HALFTONE = 4;
+        private const uint GW_HWNDNEXT = 2;
         private const uint INPUT_MOUSE = 0;
         private const uint INPUT_KEYBOARD = 1;
         private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
@@ -96,12 +101,12 @@ namespace HarnessOverlayApp
             snap.ScreenWidth = bounds.Width;
             snap.ScreenHeight = bounds.Height;
 
-            // Start UIA collection on a background thread with a hard 75ms budget so heavy Electron/Qt apps never stall capture
+            // Start UIA collection on a background thread with a 220ms budget for crisp Set-of-Marks
             var uiaSnap = new ScreenSnapshot { ScreenLeft = bounds.Left, ScreenTop = bounds.Top, ScreenWidth = bounds.Width, ScreenHeight = bounds.Height };
             var uiaTask = Task.Run(delegate { CollectUiaMarks(uiaSnap, excludePid, maxMarks); });
 
-            // Direct Win32 StretchBlt straight into a compact 960px bitmap (avoids 10MB full-res allocation!)
-            int targetW = bounds.Width > 960 ? 960 : bounds.Width;
+            // Direct Win32 StretchBlt into a sharp 1280px bitmap (readable text & toolbar icons for Vision)
+            int targetW = bounds.Width > 1280 ? 1280 : bounds.Width;
             int targetH = (int)Math.Round(bounds.Height * (targetW / (double)bounds.Width));
             if (targetH < 64) targetH = 64;
 
@@ -117,7 +122,7 @@ namespace HarnessOverlayApp
                         if (srcDc != IntPtr.Zero)
                         {
                             dstDc = g.GetHdc();
-                            SetStretchBltMode(dstDc, COLORONCOLOR);
+                            SetStretchBltMode(dstDc, HALFTONE);
                             bltOk = StretchBlt(dstDc, 0, 0, targetW, targetH, srcDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
                         }
                     }
@@ -132,13 +137,13 @@ namespace HarnessOverlayApp
                         using (var gRaw = Graphics.FromImage(raw))
                         {
                             gRaw.CopyFromScreen(bounds.Left, bounds.Top, 0, 0, bounds.Size, CopyPixelOperation.SourceCopy);
-                            g.InterpolationMode = InterpolationMode.Low;
+                            g.InterpolationMode = InterpolationMode.Bilinear;
                             g.DrawImage(raw, 0, 0, targetW, targetH);
                         }
                     }
 
-                    // Wait at most 75ms for UIA marks; if fast, overlay Set-of-Marks badges onto the JPEG
-                    if (uiaTask.Wait(75))
+                    // Wait up to 220ms for UIA marks; overlay Set-of-Marks badges onto the JPEG
+                    if (uiaTask.Wait(220))
                     {
                         snap.WindowTitle = uiaSnap.WindowTitle;
                         snap.ProcessName = uiaSnap.ProcessName;
@@ -152,12 +157,12 @@ namespace HarnessOverlayApp
                     }
                 }
 
-                using (var ms = new MemoryStream(48 * 1024))
+                using (var ms = new MemoryStream(96 * 1024))
                 {
                     if (JpegCodec != null)
                     {
                         var ep = new EncoderParameters(1);
-                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 62L);
+                        ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 82L);
                         scaled.Save(ms, JpegCodec, ep);
                     }
                     else
@@ -236,36 +241,49 @@ namespace HarnessOverlayApp
             return new[] { wanted };
         }
 
+        private static IntPtr FindTopExternalWindow(int excludePid)
+        {
+            IntPtr h = GetForegroundWindow();
+            var cls = new StringBuilder(128);
+            int guard = 0;
+            while (h != IntPtr.Zero && guard++ < 80)
+            {
+                if (IsWindowVisible(h) && !IsIconic(h))
+                {
+                    uint pid = 0;
+                    GetWindowThreadProcessId(h, out pid);
+                    if (excludePid <= 0 || pid != (uint)excludePid)
+                    {
+                        cls.Clear();
+                        GetClassName(h, cls, cls.Capacity);
+                        string cname = cls.ToString();
+                        if (cname != "Shell_TrayWnd" && cname != "Progman" && cname != "WorkerW" && cname != "Windows.UI.Core.CoreWindow")
+                        {
+                            try
+                            {
+                                var el = AutomationElement.FromHandle(h);
+                                var r = el.Current.BoundingRectangle;
+                                if (!r.IsEmpty && !double.IsInfinity(r.Width) && r.Width >= 200 && r.Height >= 140)
+                                    return h;
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                h = GetWindow(h, GW_HWNDNEXT);
+            }
+            return IntPtr.Zero;
+        }
+
         private static void CollectUiaMarks(ScreenSnapshot snap, int excludePid, int maxMarks)
         {
             try
             {
-                IntPtr fgHwnd = GetForegroundWindow();
-                uint fgPid = 0;
-                if (fgHwnd != IntPtr.Zero) GetWindowThreadProcessId(fgHwnd, out fgPid);
-
                 AutomationElement targetWin = null;
-                if (fgHwnd != IntPtr.Zero && (excludePid <= 0 || fgPid != (uint)excludePid))
+                IntPtr topHwnd = FindTopExternalWindow(excludePid);
+                if (topHwnd != IntPtr.Zero)
                 {
-                    try { targetWin = AutomationElement.FromHandle(fgHwnd); } catch { targetWin = null; }
-                }
-                if (targetWin == null)
-                {
-                    var children = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
-                    for (int i = 0; i < children.Count; i++)
-                    {
-                        try
-                        {
-                            var w = children[i];
-                            if (excludePid > 0 && w.Current.ProcessId == excludePid) continue;
-                            if (w.Current.IsOffscreen) continue;
-                            var wr = w.Current.BoundingRectangle;
-                            if (wr.IsEmpty || double.IsInfinity(wr.Width) || wr.Width < 160 || wr.Height < 100) continue;
-                            targetWin = w;
-                            break;
-                        }
-                        catch { }
-                    }
+                    try { targetWin = AutomationElement.FromHandle(topHwnd); } catch { targetWin = null; }
                 }
                 if (targetWin == null) return;
 
