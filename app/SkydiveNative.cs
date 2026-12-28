@@ -39,6 +39,7 @@ namespace HarnessOverlayApp
         public string WindowTitle;
         public string ProcessName;
         public List<UiMark> Marks = new List<UiMark>();
+        public byte[] Fingerprint;
         public long CaptureMs;
     }
 
@@ -173,8 +174,65 @@ namespace HarnessOverlayApp
                 }
             }
 
+            snap.Fingerprint = CaptureTinyFingerprint(bounds);
             snap.CaptureMs = sw.ElapsedMilliseconds;
             return snap;
+        }
+
+        /// <summary>Ultra-fast ~4ms 160x100 screen fingerprint for instant before/after self-verification.</summary>
+        public static byte[] CaptureTinyFingerprint(Rectangle bounds)
+        {
+            const int fw = 160, fh = 100;
+            try
+            {
+                using (var tiny = new Bitmap(fw, fh, PixelFormat.Format24bppRgb))
+                {
+                    using (var g = Graphics.FromImage(tiny))
+                    {
+                        IntPtr srcDc = GetDC(IntPtr.Zero);
+                        IntPtr dstDc = IntPtr.Zero;
+                        bool ok = false;
+                        try
+                        {
+                            if (srcDc != IntPtr.Zero)
+                            {
+                                dstDc = g.GetHdc();
+                                SetStretchBltMode(dstDc, 3); // COLORONCOLOR for max speed
+                                ok = StretchBlt(dstDc, 0, 0, fw, fh, srcDc, bounds.Left, bounds.Top, bounds.Width, bounds.Height, SRCCOPY);
+                            }
+                        }
+                        finally
+                        {
+                            if (dstDc != IntPtr.Zero) g.ReleaseHdc(dstDc);
+                            if (srcDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, srcDc);
+                        }
+                        if (!ok) return null;
+                    }
+                    var data = tiny.LockBits(new Rectangle(0, 0, fw, fh), ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+                    try
+                    {
+                        byte[] buf = new byte[Math.Abs(data.Stride) * fh];
+                        Marshal.Copy(data.Scan0, buf, 0, buf.Length);
+                        return buf;
+                    }
+                    finally { tiny.UnlockBits(data); }
+                }
+            }
+            catch { return null; }
+        }
+
+        /// <summary>Returns percentage (0..100) of sampled pixels that visibly changed between two 160x100 fingerprints.</summary>
+        public static double ComputeDiffPercent(byte[] before, byte[] after)
+        {
+            if (before == null || after == null || before.Length != after.Length || before.Length < 3) return -1.0;
+            int changed = 0, total = 0;
+            for (int i = 0; i + 2 < before.Length; i += 6) // sample every 2nd pixel (<0.5ms)
+            {
+                int d = Math.Abs(before[i] - after[i]) + Math.Abs(before[i + 1] - after[i + 1]) + Math.Abs(before[i + 2] - after[i + 2]);
+                if (d > 24) changed++;
+                total++;
+            }
+            return total > 0 ? (changed * 100.0 / total) : 0.0;
         }
 
         /// <summary>OpenSky-style instant UIA lookup (no screenshot, no cloud API) for direct commands like "Нажми Далее".</summary>

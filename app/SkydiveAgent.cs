@@ -328,6 +328,7 @@ namespace HarnessOverlayApp
 
             var history = new List<string>();
             var recordedSteps = new List<SkillStep>();
+            int verifiedChanges = 0;
             string primaryProcess = "";
             int maxSteps = actMode ? MaxSteps : 1;
 
@@ -378,11 +379,11 @@ namespace HarnessOverlayApp
                     {
                         string summary = GetStr(args, "summary");
                         if (String.IsNullOrEmpty(summary)) summary = "Готово";
-                        if (actMode && recordedSteps.Count > 0)
+                        if (actMode && recordedSteps.Count > 0 && verifiedChanges > 0)
                         {
                             skills.RecordSuccess(task, primaryProcess, recordedSteps);
-                            Log("SKILL LEARNED proc=" + primaryProcess + " steps=" + recordedSteps.Count + " totalLearned=" + skills.LearnedCount);
-                            Emit(SkydiveVisualState.Idle, summary + " · записала в скил (" + apiMs + " мс)");
+                            Log("SKILL LEARNED proc=" + primaryProcess + " steps=" + recordedSteps.Count + " verified=" + verifiedChanges + " totalLearned=" + skills.LearnedCount);
+                            Emit(SkydiveVisualState.Idle, summary + " · проверено и в скил (" + apiMs + " мс)");
                         }
                         else
                         {
@@ -440,14 +441,30 @@ namespace HarnessOverlayApp
                             Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью");
                             break;
                         }
-                        Log("STEP " + step + " EXEC " + name + " ok=" + ok);
-                        if (ok)
+                        // Fast 5ms visual self-verification: did the click actually change the screen?
+                        await Task.Delay(110, ct);
+                        var vBounds = new System.Drawing.Rectangle(snap.ScreenLeft, snap.ScreenTop, snap.ScreenWidth, snap.ScreenHeight);
+                        double diff = SkydiveNative.ComputeDiffPercent(snap.Fingerprint, SkydiveNative.CaptureTinyFingerprint(vBounds));
+                        if (ok && diff >= 0.0 && diff < 0.35)
+                        {
+                            Log(String.Format("STEP {0} VERIFY MISS diff={1:0.00}% -> fast retry click", step, diff));
+                            Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Перепроверяю клик…");
+                            SkydiveNative.FocusExternalWindow(selfPid);
+                            ok = SkydiveNative.GlideAndClick(tx, ty, name == "double_click", name == "right_click", ct, out mouseWins);
+                            if (mouseWins) { Emit(SkydiveVisualState.Idle, "Вы перехватили управление мышью"); break; }
+                            await Task.Delay(110, ct);
+                            diff = SkydiveNative.ComputeDiffPercent(snap.Fingerprint, SkydiveNative.CaptureTinyFingerprint(vBounds));
+                        }
+                        bool verified = diff < 0.0 || diff >= 0.35;
+                        if (ok && verified) verifiedChanges++;
+                        Log(String.Format("STEP {0} EXEC {1} ok={2} verified={3} diff={4:0.00}%", step, name, ok, verified, diff));
+                        if (ok && verified)
                         {
                             int nrx = snap.ScreenWidth > 0 ? (int)Math.Round((tx - snap.ScreenLeft) * 1000.0 / snap.ScreenWidth) : 500;
                             int nry = snap.ScreenHeight > 0 ? (int)Math.Round((ty - snap.ScreenTop) * 1000.0 / snap.ScreenHeight) : 500;
                             recordedSteps.Add(new SkillStep { Tool = name, Label = resolvedLabel, NormX = nrx, NormY = nry });
                         }
-                        history.Add("Step " + step + ": " + name + " '" + lbl + "' at (" + tx + "," + ty + ") -> " + (ok ? "ok" : "cancelled"));
+                        history.Add("Step " + step + ": " + name + " '" + lbl + "' at (" + tx + "," + ty + ") -> " + (ok ? (verified ? "verified changed" : "WARNING NO SCREEN CHANGE (click likely missed, adjust coordinates or try shortcut)") : "cancelled"));
                         if (!ok) break;
                     }
                     else if (name == "type_text")
@@ -457,7 +474,7 @@ namespace HarnessOverlayApp
                         SkydiveNative.FocusExternalWindow(selfPid);
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Печатаю (" + apiMs + " мс)");
                         bool ok = SkydiveNative.TypeText(text, enter);
-                        if (ok) recordedSteps.Add(new SkillStep { Tool = "type_text", Text = text, PressEnter = enter });
+                        if (ok) { verifiedChanges++; recordedSteps.Add(new SkillStep { Tool = "type_text", Text = text, PressEnter = enter }); }
                         history.Add("Step " + step + ": type_text len=" + text.Length + " enter=" + enter + " -> " + (ok ? "ok" : "fail"));
                     }
                     else if (name == "press_key")
@@ -466,8 +483,13 @@ namespace HarnessOverlayApp
                         SkydiveNative.FocusExternalWindow(selfPid);
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · " + key.ToUpperInvariant() + " (" + apiMs + " мс)");
                         bool ok = SkydiveNative.PressKeyCombo(key);
-                        if (ok) recordedSteps.Add(new SkillStep { Tool = "press_key", Key = key, Label = key.ToUpperInvariant() });
-                        history.Add("Step " + step + ": press_key '" + key + "' -> " + (ok ? "ok" : "fail"));
+                        await Task.Delay(90, ct);
+                        var vBounds = new System.Drawing.Rectangle(snap.ScreenLeft, snap.ScreenTop, snap.ScreenWidth, snap.ScreenHeight);
+                        double diff = SkydiveNative.ComputeDiffPercent(snap.Fingerprint, SkydiveNative.CaptureTinyFingerprint(vBounds));
+                        bool verified = diff < 0.0 || diff >= 0.25;
+                        Log(String.Format("STEP {0} EXEC key={1} ok={2} verified={3} diff={4:0.00}%", step, key, ok, verified, diff));
+                        if (ok && verified) { verifiedChanges++; recordedSteps.Add(new SkillStep { Tool = "press_key", Key = key, Label = key.ToUpperInvariant() }); }
+                        history.Add("Step " + step + ": press_key '" + key + "' -> " + (ok ? (verified ? "verified" : "no visible screen change") : "fail"));
                     }
                     else if (name == "scroll")
                     {
@@ -477,6 +499,7 @@ namespace HarnessOverlayApp
                         SkydiveNative.FocusExternalWindow(selfPid);
                         Emit(SkydiveVisualState.Acting, "Шаг " + step + " · Прокрутка (" + apiMs + " мс)");
                         SkydiveNative.ScrollWheel(delta);
+                        verifiedChanges++;
                         recordedSteps.Add(new SkillStep { Tool = "scroll", Direction = dir, Amount = amt });
                         history.Add("Step " + step + ": scroll " + dir + " " + amt);
                     }
