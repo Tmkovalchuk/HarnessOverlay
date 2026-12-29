@@ -82,6 +82,9 @@ namespace HarnessOverlayApp
             ClientSize = new Size(1100, 924);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
+            // Skydive: at login only the floating HUD capsule + tray icon appear. The full panel is opened on demand (≡, Ctrl+Alt+H, or the tray).
+            ShowInTaskbar = false;
+            Opacity = 0;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = Palette.Window;
             ForeColor = Palette.Text;
@@ -490,6 +493,12 @@ namespace HarnessOverlayApp
             skydivePill.MicToggled += delegate { ToggleVoice(); };
             skydivePill.ModeChanged += delegate(SkydiveRunMode mode)
             {
+                // Switching mode must never leave a stale pencil card on screen or a hidden old loop (e.g. Watch) running.
+                if (skydiveAgent != null) { try { skydiveAgent.Cancel(); } catch { } }
+                if (!closing && !picking && !mutating)
+                {
+                    try { SkydiveNative.FastOverlayFire(Application.StartupPath, new Dictionary<string, object> { { "action", "clear" } }, null); } catch { }
+                }
                 skydiveMode = mode;
                 bool isAct = (mode == SkydiveRunMode.Act);
                 if (voice != null && voice.Running)
@@ -1180,6 +1189,7 @@ namespace HarnessOverlayApp
         private void ShowPanel()
         {
             if (closing || IsDisposed) return;
+            Opacity = 1;
             if (!Visible) Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate(); BringToFront();
@@ -1188,7 +1198,7 @@ namespace HarnessOverlayApp
         private void TogglePanel()
         {
             if (picking || closing) return;
-            if (Visible && WindowState != FormWindowState.Minimized && ContainsFocus) Hide();
+            if (Visible && WindowState != FormWindowState.Minimized) Hide();
             else ShowPanel();
         }
 
@@ -1285,12 +1295,13 @@ namespace HarnessOverlayApp
             if (tray != null) tray.Visible = true;
             if (skydivePill != null && !skydivePill.IsDisposed) { skydivePill.Show(); skydivePill.TopMost = true; }
             if (killSwitchTimer != null) killSwitchTimer.Start();
-            if (skydiveAgent != null) Task.Run(delegate { skydiveAgent.EnsureDeepSeekHarnessRunning(false); });
+            if (skydiveAgent != null) { var ignored = Task.Run(delegate { skydiveAgent.EnsureDeepSeekHarnessRunning(false); }); }
             StartVoiceWorker();
             statusTimer.Start();
             await RefreshStatus(true);
-            textBox.Focus();
-            textBox.Select(textBox.TextLength, 0);
+            // Keep the studio panel hidden at startup: the Skydive HUD capsule is the whole interface until the user asks for the full panel.
+            Hide();
+            Opacity = 1;
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

@@ -50,13 +50,17 @@ namespace HarnessOverlayApp
         [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public UIntPtr dwExtraInfo; }
         [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx, dy; public uint mouseData, dwFlags, time; public UIntPtr dwExtraInfo; }
         [StructLayout(LayoutKind.Explicit)] public struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public MOUSEINPUT mi; [FieldOffset(8)] public KEYBDINPUT ki; }
+        [StructLayout(LayoutKind.Sequential)] private struct WINRECT { public int Left, Top, Right, Bottom; }
 
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out WINRECT lpRect);
         [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+        private delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
+        [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
         [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
         [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT pt);
@@ -86,6 +90,23 @@ namespace HarnessOverlayApp
         private const uint GA_ROOT = 2;
 
         private static readonly ImageCodecInfo JpegCodec = FindJpegCodec();
+
+        // Process lookup is the slowest part of app switching (~15-40 ms per process). Cache names by PID.
+        private static readonly Dictionary<int, string> ProcNameCache = new Dictionary<int, string>();
+        private static string GetProcNameCached(uint pid)
+        {
+            if (pid == 0) return "";
+            int key = (int)pid;
+            lock (ProcNameCache)
+            {
+                string cached;
+                if (ProcNameCache.TryGetValue(key, out cached)) return cached;
+            }
+            string name = "";
+            try { using (var p = Process.GetProcessById(key)) name = p.ProcessName ?? ""; } catch { }
+            lock (ProcNameCache) { ProcNameCache[key] = name; }
+            return name;
+        }
 
         private static ImageCodecInfo FindJpegCodec()
         {
@@ -311,10 +332,36 @@ namespace HarnessOverlayApp
             {
                 uint pid = 0;
                 GetWindowThreadProcessId(hwnd, out pid);
-                if (pid > 0) using (var p = Process.GetProcessById((int)pid)) return p.ProcessName ?? "";
+                return ResolveAppProcessName(hwnd, pid);
             }
             catch { }
             return "";
+        }
+
+        /// <summary>UWP apps (Calculator, Settings, Photos...) are hosted by ApplicationFrameHost.exe; the real app process is the hosted CoreWindow child. Resolve it so active-window detection and learned skills know which app is really in front.</summary>
+        private static string ResolveAppProcessName(IntPtr hwnd, uint ownerPid)
+        {
+            string name = GetProcNameCached(ownerPid);
+            if (!String.Equals(name, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase)) return name;
+            string hosted = "";
+            try
+            {
+                EnumChildWindows(hwnd, delegate(IntPtr child, IntPtr lp)
+                {
+                    uint cpid = 0;
+                    GetWindowThreadProcessId(child, out cpid);
+                    if (cpid == 0 || cpid == ownerPid) return true;
+                    string cn = GetProcNameCached(cpid);
+                    if (cn.Length > 0 && !String.Equals(cn, "ApplicationFrameHost", StringComparison.OrdinalIgnoreCase))
+                    {
+                        hosted = cn;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return hosted.Length > 0 ? hosted : name;
         }
 
         /// <summary>Draws a crisp 0..1000 coordinate grid (major 100 + minor 50 lines + edge labels) ONLY on the JPEG sent to the VLM for 100% hit accuracy.</summary>
@@ -379,8 +426,7 @@ namespace HarnessOverlayApp
                         found = hWnd;
                         return false;
                     }
-                    string pn = "";
-                    try { using (var p = Process.GetProcessById((int)pid)) pn = (p.ProcessName ?? "").ToLowerInvariant(); } catch { }
+                    string pn = ResolveAppProcessName(hWnd, pid).ToLowerInvariant();
                     if (pn.Length > 0 && pn.Contains(kw) && title.Length > 0)
                     {
                         found = hWnd;
@@ -424,7 +470,11 @@ namespace HarnessOverlayApp
                 }
             }
             catch { SetForegroundWindow(target); }
-            Thread.Sleep(20);
+            for (int i = 0; i < 12; i++)
+            {
+                if (GetForegroundWindow() == target) return true;
+                Thread.Sleep(2);
+            }
             return GetForegroundWindow() == target;
         }
 
@@ -438,10 +488,34 @@ namespace HarnessOverlayApp
             catch { }
         }
 
+        // Returns true only when an external window (not our HUD) actually owns the foreground.
+        // Retries briefly so the HUD's own post-submit refocus cannot race with typing.
+        public static bool EnsureExternalForeground(int excludePid)
+        {
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                try
+                {
+                    IntPtr h = FindTopExternalWindow(excludePid);
+                    if (h != IntPtr.Zero) ForceFocusWindow(h);
+                    IntPtr fg = GetForegroundWindow();
+                    if (fg != IntPtr.Zero)
+                    {
+                        uint pid = 0;
+                        GetWindowThreadProcessId(fg, out pid);
+                        if (pid != (uint)excludePid) return true;
+                    }
+                }
+                catch { }
+                Thread.Sleep(10);
+            }
+            return false;
+        }
+
         private static readonly HashSet<string> IgnoredShellProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "ClickToDo", "SearchHost", "StartMenuExperienceHost", "ShellExperienceHost",
-            "TextInputHost", "ScreenClippingHost", "LockApp", "ApplicationFrameHost"
+            "TextInputHost", "ScreenClippingHost", "LockApp"
         };
 
         private static IntPtr FindTopExternalWindow(int excludePid)
@@ -457,8 +531,7 @@ namespace HarnessOverlayApp
                     GetWindowThreadProcessId(h, out pid);
                     if (excludePid <= 0 || pid != (uint)excludePid)
                     {
-                        string pname = "";
-                        try { using (var p = Process.GetProcessById((int)pid)) pname = p.ProcessName ?? ""; } catch { }
+                        string pname = ResolveAppProcessName(h, pid);
                         if (IgnoredShellProcs.Contains(pname))
                         {
                             h = GetWindow(h, GW_HWNDNEXT);
@@ -469,14 +542,16 @@ namespace HarnessOverlayApp
                         string cname = cls.ToString();
                         if (cname != "Shell_TrayWnd" && cname != "Progman" && cname != "WorkerW" && cname != "Windows.UI.Core.CoreWindow")
                         {
-                            try
+                            // Use the native window rect: UIA BoundingRectangle is often empty for UWP frames
+                            // (Notepad/Calculator hosted by ApplicationFrameHost), which made FocusExternalWindow skip them
+                            // and type into the HUD itself instead of the target app.
+                            WINRECT wr;
+                            if (GetWindowRect(h, out wr))
                             {
-                                var el = AutomationElement.FromHandle(h);
-                                var r = el.Current.BoundingRectangle;
-                                if (!r.IsEmpty && !double.IsInfinity(r.Width) && r.Width >= 200 && r.Height >= 140)
-                                    return h;
+                                int ww = wr.Right - wr.Left;
+                                int wh = wr.Bottom - wr.Top;
+                                if (ww >= 200 && wh >= 140) return h;
                             }
-                            catch { }
                         }
                     }
                 }
@@ -498,7 +573,7 @@ namespace HarnessOverlayApp
                 if (targetWin == null) return;
 
                 try { snap.WindowTitle = targetWin.Current.Name ?? ""; } catch { snap.WindowTitle = ""; }
-                try { using (var p = Process.GetProcessById(targetWin.Current.ProcessId)) snap.ProcessName = p.ProcessName; } catch { snap.ProcessName = ""; }
+                try { snap.ProcessName = ResolveAppProcessName(topHwnd, (uint)targetWin.Current.ProcessId); } catch { snap.ProcessName = ""; }
 
                 var cond = new OrCondition(
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
@@ -631,6 +706,31 @@ namespace HarnessOverlayApp
                 SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
             }
             return true;
+        }
+
+        /// <summary>Instant verified-skill click: no cursor glide, straight to the recorded point (keeps learned skills in the 20-90 ms class).</summary>
+        public static bool FastClick(int targetX, int targetY, bool doubleClick, bool rightClick)
+        {
+            try
+            {
+                SetCursorPos(targetX, targetY);
+                Thread.Sleep(6);
+                uint downFlag = rightClick ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+                uint upFlag = rightClick ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+                var click = new INPUT[]
+                {
+                    new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = downFlag } },
+                    new INPUT { type = INPUT_MOUSE, mi = new MOUSEINPUT { dwFlags = upFlag } }
+                };
+                SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
+                if (doubleClick && !rightClick)
+                {
+                    Thread.Sleep(18);
+                    SendInput((uint)click.Length, click, Marshal.SizeOf(typeof(INPUT)));
+                }
+                return true;
+            }
+            catch { return false; }
         }
 
         public static bool GlideAndDrag(int x1, int y1, int x2, int y2, CancellationToken ct, out bool mouseWins)
@@ -833,6 +933,183 @@ namespace HarnessOverlayApp
                 });
             }
             catch { }
+        }
+    }
+
+    /// <summary>
+    /// Global low-level input activity watcher (mouse buttons, wheel, real key presses — NOT mouse moves).
+    /// Used by Watch mode: our own overlay/ambient animations never generate input, so the eternal
+    /// watcher only wakes up after a real user action and makes zero API calls while the user thinks.
+    /// </summary>
+    public sealed class InputActivityWatcher : IDisposable
+    {
+        private const int WH_KEYBOARD_LL = 13;
+        private const int WH_MOUSE_LL = 14;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_SYSKEYDOWN = 0x0104;
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_RBUTTONDOWN = 0x0204;
+        private const int WM_MBUTTONDOWN = 0x0207;
+        private const int WM_MOUSEWHEEL = 0x020A;
+        private const int WM_XBUTTONDOWN = 0x020B;
+        private const int WM_MOUSEHWHEEL = 0x020E;
+        private const uint WM_QUIT = 0x0012;
+
+        private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public UIntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public int ptX, ptY;
+            public uint lPrivate;
+        }
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")]
+        private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+        [DllImport("user32.dll")]
+        private static extern bool TranslateMessage(ref MSG lpMsg);
+        [DllImport("user32.dll")]
+        private static extern IntPtr DispatchMessage(ref MSG lpMsg);
+        [DllImport("user32.dll")]
+        private static extern bool PostThreadMessage(uint idThread, uint Msg, UIntPtr wParam, IntPtr lParam);
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+        [DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+        private readonly ManualResetEventSlim _activity = new ManualResetEventSlim(false);
+        private readonly ManualResetEventSlim _ready = new ManualResetEventSlim(false);
+        private Thread _thread;
+        private HookProc _mouseProcRef;
+        private HookProc _keyProcRef;
+        private IntPtr _mouseHook = IntPtr.Zero;
+        private IntPtr _keyHook = IntPtr.Zero;
+        private uint _threadId;
+        private volatile bool _disposed;
+        private volatile bool _signalOn;
+        public static bool HooksInstalled { get; private set; }
+
+        public InputActivityWatcher()
+        {
+            _thread = new Thread(HookThreadProc);
+            _thread.IsBackground = true;
+            _thread.Name = "SkydiveInputWatch";
+            _thread.Start();
+            _ready.Wait(1500);
+        }
+
+        private void HookThreadProc()
+        {
+            _threadId = GetCurrentThreadId();
+            _mouseProcRef = new HookProc(MouseHookProc);
+            _keyProcRef = new HookProc(KeyHookProc);
+            try
+            {
+                IntPtr hMod = GetModuleHandle(null);
+                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProcRef, hMod, 0);
+                _keyHook = SetWindowsHookEx(WH_KEYBOARD_LL, _keyProcRef, hMod, 0);
+                HooksInstalled = _mouseHook != IntPtr.Zero || _keyHook != IntPtr.Zero;
+            }
+            catch { HooksInstalled = false; }
+            _ready.Set();
+            try
+            {
+                MSG msg;
+                while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                {
+                    TranslateMessage(ref msg);
+                    DispatchMessage(ref msg);
+                }
+            }
+            catch { }
+            try { if (_mouseHook != IntPtr.Zero) UnhookWindowsHookEx(_mouseHook); } catch { }
+            try { if (_keyHook != IntPtr.Zero) UnhookWindowsHookEx(_keyHook); } catch { }
+            _mouseHook = IntPtr.Zero; _keyHook = IntPtr.Zero;
+        }
+
+        private void Signal()
+        {
+            if (!_signalOn) return;
+            try { _activity.Set(); } catch { }
+        }
+
+        private IntPtr MouseHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN ||
+                    msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL)
+                    Signal();
+            }
+            return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+        }
+
+        private IntPtr KeyHookProc(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) Signal();
+            }
+            return CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
+        }
+
+        /// <summary>Arm the watcher and forget any earlier activity that happened while we were busy with the API.</summary>
+        public void Arm()
+        {
+            _signalOn = false;
+            try { _activity.Reset(); } catch { }
+            _signalOn = true;
+        }
+
+        /// <summary>Blocks until a real user click / wheel / key press, or cancellation. Returns false on cancel.</summary>
+        public bool WaitForActivity(CancellationToken ct)
+        {
+            if (HooksInstalled)
+            {
+                try { _activity.Wait(ct); return !ct.IsCancellationRequested; }
+                catch (OperationCanceledException) { return false; }
+            }
+            // Fallback if low-level hooks are unavailable: last-input tick polling (may also react to mouse movement).
+            LASTINPUTINFO li = new LASTINPUTINFO();
+            li.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+            GetLastInputInfo(ref li);
+            uint baseline = li.dwTime;
+            while (!ct.IsCancellationRequested)
+            {
+                try { Thread.Sleep(45); } catch { }
+                li.dwTime = 0;
+                if (GetLastInputInfo(ref li) && li.dwTime != baseline) return true;
+            }
+            return false;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _signalOn = false;
+            try { if (_threadId != 0) PostThreadMessage(_threadId, WM_QUIT, UIntPtr.Zero, IntPtr.Zero); } catch { }
+            try { if (_thread != null && !_thread.Join(600)) { } } catch { }
+            try { _activity.Dispose(); } catch { }
+            try { _ready.Dispose(); } catch { }
         }
     }
 }

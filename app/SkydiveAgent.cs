@@ -29,6 +29,25 @@ namespace HarnessOverlayApp
         private readonly HttpClient http;
         private readonly object runGate = new object();
         private CancellationTokenSource activeCts;
+        private int hintClearGen;
+
+        private void CancelHintClear() { Interlocked.Increment(ref hintClearGen); }
+
+        // Hints are meant to be quick: after a few seconds the card, pencil ring and AI cursor vanish by themselves.
+        private void ScheduleHintClear(int delayMs)
+        {
+            int gen = Interlocked.Increment(ref hintClearGen);
+            Task.Delay(delayMs).ContinueWith(delegate
+            {
+                if (Volatile.Read(ref hintClearGen) != gen) return;
+                try
+                {
+                    SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
+                    SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "cursor" }, { "visible", false } }, null);
+                }
+                catch { }
+            });
+        }
 
         public event Action<SkydiveVisualState, string> StatusChanged;
         public Func<System.Drawing.Rectangle> SelfHudBoundsProvider;
@@ -91,6 +110,7 @@ namespace HarnessOverlayApp
 
         public void Cancel()
         {
+            CancelHintClear();
             lock (runGate)
             {
                 if (activeCts != null)
@@ -107,6 +127,7 @@ namespace HarnessOverlayApp
         public void StartTask(string task, SkydiveRunMode mode)
         {
             if (String.IsNullOrWhiteSpace(task)) return;
+            CancelHintClear();
             CancellationTokenSource cts;
             lock (runGate)
             {
@@ -118,6 +139,8 @@ namespace HarnessOverlayApp
                 cts = new CancellationTokenSource();
                 activeCts = cts;
             }
+            // Every new task starts from a clean glass surface: remove any leftover guide card / pencil sketch.
+            SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "clear" } }, null);
             if (mode == SkydiveRunMode.Watch)
                 Task.Run(async delegate { await RunWatchLoopAsync(task.Trim(), cts.Token); });
             else
@@ -184,6 +207,9 @@ namespace HarnessOverlayApp
                 SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object> { { "action", "ambient" }, { "active", true }, { "mode", "listening" } }, bridge);
                 var screenRect = System.Windows.Forms.SystemInformation.VirtualScreen;
                 byte[] lastFp = null;
+                using (var inputWatch = new InputActivityWatcher())
+                {
+                Log("WATCH input watcher hooks=" + InputActivityWatcher.HooksInstalled);
 
                 // Runs forever under DeepSeek Harness Computer-Use supervision until user hits Stop or double-Esc
                 while (!ct.IsCancellationRequested)
@@ -276,21 +302,19 @@ namespace HarnessOverlayApp
                         Emit(SkydiveVisualState.Listening, (status == "mistake" ? "⚠ Поправьте · " : "✓ Верно · присматриваю (") + apiMs + " мс)");
                     }
 
-                    // Capture baseline AFTER our overlay is drawn, then silently watch forever for the user's next real action (diff >= 0.75%)
-                    await Task.Delay(250, ct);
+                    // Silently wait for the user's NEXT REAL ACTION. The old pixel-diff poll self-triggered on our own
+                    // overlay animations (ambient glow pulse, card fade-in, pencil breathing) and burned API calls forever.
+                    // Low-level input hooks ignore mouse moves and never fire for our animations, so idle = ZERO requests.
                     lastFp = SkydiveNative.CaptureTinyFingerprint(screenRect);
-                    while (!ct.IsCancellationRequested)
-                    {
-                        await Task.Delay(240, ct);
-                        byte[] nowFp = SkydiveNative.CaptureTinyFingerprint(screenRect);
-                        double diff = SkydiveNative.ComputeDiffPercent(lastFp, nowFp);
-                        if (diff >= 0.75)
-                        {
-                            Log(String.Format("WATCH user action detected diff={0:0.00}%", diff));
-                            await Task.Delay(300, ct);
-                            break;
-                        }
-                    }
+                    inputWatch.Arm();
+                    if (!inputWatch.WaitForActivity(ct)) break;
+                    Log("WATCH real user input detected (hooks=" + InputActivityWatcher.HooksInstalled + ")");
+                    // Let the screen settle (~0.45 s) after the user's click/keypress, then evaluate with a fresh capture.
+                    await Task.Delay(450, ct);
+                    byte[] afterFp = SkydiveNative.CaptureTinyFingerprint(screenRect);
+                    double settleDiff = SkydiveNative.ComputeDiffPercent(lastFp, afterFp);
+                    Log(String.Format("WATCH user action detected diff={0:0.00}%", settleDiff));
+                }
                 }
             }
             catch (OperationCanceledException)
@@ -554,6 +578,15 @@ namespace HarnessOverlayApp
                 string payload = task.Substring(task.IndexOf(' ') + 1).Trim().Trim('"', '«', '»');
                 if (payload.Length > 0)
                 {
+                    // The HUD refocuses its prompt box right after Enter. Wait for that to settle, then hand
+                    // focus back to the external app and only type once the HUD no longer owns the foreground.
+                    Thread.Sleep(30);
+                    if (!SkydiveNative.EnsureExternalForeground(selfPid) || !SkydiveNative.EnsureExternalForeground(selfPid))
+                    {
+                        Log("TYPE aborted: focus stayed on HUD");
+                        Emit(SkydiveVisualState.Error, "Фокус остался на HUD — печать отменена");
+                        return true;
+                    }
                     SkydiveNative.TypeText(payload, false);
                     Emit(SkydiveVisualState.Idle, "Введено · " + sw.ElapsedMilliseconds + " мс");
                     return true;
@@ -561,12 +594,16 @@ namespace HarnessOverlayApp
             }
             if (actMode && (low == "прокрути вниз" || low == "листай вниз"))
             {
+                SkydiveNative.FocusExternalWindow(selfPid);
+                Thread.Sleep(10);
                 SkydiveNative.ScrollWheel(-420);
                 Emit(SkydiveVisualState.Idle, "Прокрутка вниз · " + sw.ElapsedMilliseconds + " мс");
                 return true;
             }
             if (actMode && (low == "прокрути вверх" || low == "листай вверх"))
             {
+                SkydiveNative.FocusExternalWindow(selfPid);
+                Thread.Sleep(10);
                 SkydiveNative.ScrollWheel(420);
                 Emit(SkydiveVisualState.Idle, "Прокрутка вверх · " + sw.ElapsedMilliseconds + " мс");
                 return true;
@@ -646,28 +683,14 @@ namespace HarnessOverlayApp
                 }
                 else if (st.Tool == "click" || st.Tool == "double_click" || st.Tool == "right_click")
                 {
-                    int tx = 0, ty = 0, rx = 0, ry = 0, rw = 76, rh = 44;
-                    UiMark live = !String.IsNullOrEmpty(st.Label) ? SkydiveNative.FindControlFast(st.Label, selfPid) : null;
-                    if (live != null)
-                    {
-                        tx = live.CenterX; ty = live.CenterY; rx = live.X; ry = live.Y; rw = live.Width; rh = live.Height;
-                    }
-                    else
-                    {
-                        tx = bounds.Left + (int)Math.Round(st.NormX * bounds.Width / 1000.0);
-                        ty = bounds.Top + (int)Math.Round(st.NormY * bounds.Height / 1000.0);
-                        rx = tx - rw / 2; ry = ty - rh / 2;
-                    }
+                    // Learned skills were recorded from verified successful steps: replay at the recorded normalized point instantly (no UIA scan, no glide).
+                    int tx = bounds.Left + (int)Math.Round(st.NormX * bounds.Width / 1000.0);
+                    int ty = bounds.Top + (int)Math.Round(st.NormY * bounds.Height / 1000.0);
+                    int rw = 76, rh = 44, rx = tx - 38, ry = ty - 22;
                     ShowPencilTarget("Скил: " + (st.Label ?? "клик"), rx, ry, rw, rh, tx, ty, "Скил", "act");
-                    bool mouseWins;
-                    SkydiveNative.GlideAndClick(tx, ty, st.Tool == "double_click", st.Tool == "right_click", ct, out mouseWins);
-                    if (mouseWins)
-                    {
-                        Emit(SkydiveVisualState.Idle, "Вы перехватили управление");
-                        return true;
-                    }
+                    SkydiveNative.FastClick(tx, ty, st.Tool == "double_click", st.Tool == "right_click");
                 }
-                if (skill.Steps.Count > 1) Thread.Sleep(110);
+                if (skill.Steps.Count > 1) Thread.Sleep(22);
             }
             Emit(SkydiveVisualState.Idle, "Скил выполнен · " + sw.ElapsedMilliseconds + " мс");
             Log("SKILL DONE ms=" + sw.ElapsedMilliseconds);
@@ -775,6 +798,7 @@ namespace HarnessOverlayApp
                             Emit(SkydiveVisualState.Idle, summary + " (" + apiMs + " мс)");
                         }
                         Log("TASK done: " + summary);
+                        ScheduleHintClear(3000);
                         break;
                     }
 
@@ -973,6 +997,7 @@ namespace HarnessOverlayApp
 
         private void ShowPencilTarget(string caption, int rx, int ry, int rw, int rh, int tx, int ty, string cursorLabel, string cursorMode)
         {
+            ScheduleHintClear(5500);
             SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object>
             {
                 { "action", "cursor" }, { "visible", true }, { "x", tx }, { "y", ty },
@@ -982,17 +1007,18 @@ namespace HarnessOverlayApp
             SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object>
             {
                 { "action", "show" }, { "id", "skydive-step" }, { "text", caption },
-                { "width", 360 }, { "font_size", 18 }, { "placement", "auto" },
+                { "width", 560 }, { "font_size", 26 }, { "placement", "auto" },
                 { "target_rect", new Dictionary<string, object> { { "x", rx }, { "y", ry }, { "width", rw }, { "height", rh } } }
             }, bridge);
         }
 
         private void ShowPlainCard(string caption)
         {
+            ScheduleHintClear(5500);
             SkydiveNative.FastOverlayFire(projectRoot, new Dictionary<string, object>
             {
                 { "action", "show" }, { "id", "skydive-step" }, { "text", caption },
-                { "width", 420 }, { "font_size", 19 }, { "anchor", "top-center" }
+                { "width", 600 }, { "font_size", 27 }, { "anchor", "top-center" }
             }, bridge);
         }
 
